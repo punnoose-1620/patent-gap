@@ -387,7 +387,7 @@ Return the analysis in the following format:
       "similarity_score": "<number: Similarity score between 0 and 1>",
       "source": "<string: Source of the product details>",
       "url_to_claim": "<string: URL to the claim>",
-      "justification": "<string: Justification for the similarity score>",
+      "justification": "<string: Explain why these two claims are this similarity_score percent similar — cite shared elements, capabilities, or wording; do not merely restate the score (e.g. avoid 'strong match' / 'high similarity' alone)>",
       "ref_claim_index": "<integer: Exact index of the matched reference claim from the tagged list below>",
       "ref_claim_flag": "<string: Must be exactly '<ref_claim_flag_replacement>'>"
     }
@@ -397,6 +397,7 @@ Rules:
 - Similarity score is a number between 0 and 1 that represents the similarity between the infringing claim and the reference claim.
 - The higher the similarity score, the more similar the claims are.
 - The similarity score is calculated using the cosine similarity algorithm.
+- justification must explain why the paired claims deserve that similarity_score (concrete overlap); do not only label the score as high/medium/low.
 - ref_claim_index MUST be one of the integer indices shown on the reference claims (e.g. if a line is tagged [index=3], use 3).
 - ref_claim_flag MUST be exactly "<ref_claim_flag_replacement>" for every item.
 - claim is the infringing/product claim text (not the patent reference claim).

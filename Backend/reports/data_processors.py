@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from models.cases import get_case_by_id, get_unsorted_cases_for_user
 from models.folders import get_folder
 from models.notes import get_notes_for_case
-from reports.styles import MATCH_TICK_THRESHOLD
+from reports.styles import MATCH_TICK_THRESHOLD, REPORT_MIN_SIMILARITY
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +158,28 @@ def _as_list(value) -> list:
     if isinstance(value, list):
         return value
     return [value]
+
+
+# Strip golden-set / test-leaks that models sometimes inject into justifications.
+_GOLD_LEAK_RE = re.compile(
+    r'(?:'
+    r'\[\s*GOLD(?:EN)?(?:[\s_\-]*(?:STANDARD|CASE|TEST|DATASET|SET))?\.?\s*\]'
+    r'|GOLD(?:EN)?(?:[\s_\-]+(?:STANDARD|CASE|TEST|DATASET|SET))'
+    r'|(?<![A-Za-z])GOLD(?![A-Za-z])'
+    r')',
+    re.IGNORECASE,
+)
+
+
+def sanitize_report_justification(value) -> str:
+    """Clean justification text for client-facing PDFs (no GOLD/test markers)."""
+    text = _clean_text(value)
+    if not text:
+        return ''
+    text = _GOLD_LEAK_RE.sub(' ', text)
+    text = re.sub(r'\s{2,}', ' ', text)
+    text = re.sub(r'\s+([,.;:])', r'\1', text)
+    return text.strip(' \t-–—;:')
 
 
 def _clean_text(value) -> str:
@@ -410,7 +432,11 @@ def hit_timestamp(entry: dict) -> Optional[datetime]:
 
 
 def average_similarity_for_entry(entry: dict) -> Optional[float]:
-    """Mean of nested matrix/chart scores for one infringement entry."""
+    """
+    Mean of nested matrix/chart scores for one infringement entry.
+
+    Report-only: only scores at or above REPORT_MIN_SIMILARITY (0.70) are averaged.
+    """
     if not isinstance(entry, dict):
         return None
     scores: List[float] = []
@@ -420,7 +446,7 @@ def average_similarity_for_entry(entry: dict) -> Optional[float]:
             if not isinstance(row, dict):
                 continue
             s = row.get('calculated_similarity_score')
-            if isinstance(s, (int, float)):
+            if isinstance(s, (int, float)) and float(s) >= REPORT_MIN_SIMILARITY:
                 scores.append(float(s))
     similar = entry.get('similar_claims') or []
     if isinstance(similar, list):
@@ -428,11 +454,11 @@ def average_similarity_for_entry(entry: dict) -> Optional[float]:
             if not isinstance(row, dict):
                 continue
             s = row.get('similarity_score')
-            if isinstance(s, (int, float)):
+            if isinstance(s, (int, float)) and float(s) >= REPORT_MIN_SIMILARITY:
                 scores.append(float(s))
     if not scores:
         top = entry.get('similarity_score') or entry.get('average_similarity') or entry.get('risk_score')
-        if isinstance(top, (int, float)):
+        if isinstance(top, (int, float)) and float(top) >= REPORT_MIN_SIMILARITY:
             return float(top)
         return None
     return sum(scores) / len(scores)
@@ -762,11 +788,8 @@ def _average_feature_score_for_product(
     """
     Mean of (feature × product-claim) unit scores for one product.
 
-    Scores at or below CLAIM_SIMILARITY_THRESHOLD (0.10) are excluded,
-    matching claim-matrix filtering.
+    Report-only: scores below REPORT_MIN_SIMILARITY (0.70) are excluded.
     """
-    from infringement_score_filters import score_meets_threshold
-
     if not feature or not product_id:
         return None
     feat_key = _normalize_feature_key(feature)
@@ -786,7 +809,7 @@ def _average_feature_score_for_product(
         unit = _feature_pct_to_unit(row.get('possible_infringement_percentage'))
         if unit is None:
             continue
-        if score_meets_threshold(unit):
+        if unit >= REPORT_MIN_SIMILARITY:
             scores.append(unit)
     if not scores:
         return None
@@ -804,7 +827,7 @@ def build_matrix(
     Build the claim matrix as claim × feature × hit cells.
 
     Product cell values are averages of feature_matrix scores for that
-    feature vs each of the product's claims (excluding scores ≤ 0.10).
+    feature vs each of the product's claims (excluding scores < 0.70).
     Tick/cross still uses MATCH_TICK_THRESHOLD (0.8).
     """
     notes_map = notes_map or {}
@@ -856,6 +879,8 @@ def build_matrix(
                 else:
                     # No features extracted — fall back to claim-level embedding score.
                     score = _score_for_ref_vs_entry(entry, claim.index)
+                    if score is not None and score < REPORT_MIN_SIMILARITY:
+                        score = None
                 matched = score is not None and score >= MATCH_TICK_THRESHOLD
                 cells[hit.entry_id] = MatrixCell(
                     ref_claim_index=claim.index,
@@ -865,8 +890,15 @@ def build_matrix(
                     note=claim_note or None,
                     feature=feature,
                 )
-            feature_rows.append(MatrixFeatureRow(feature=feature, cells=cells))
+            # Keep feature rows that have at least one product score ≥ report min.
+            if any(
+                c.score is not None and c.score >= REPORT_MIN_SIMILARITY
+                for c in cells.values()
+            ) or (not feature and any(c.score is not None for c in cells.values())):
+                feature_rows.append(MatrixFeatureRow(feature=feature, cells=cells))
 
+        if not feature_rows:
+            continue
         claim_blocks.append(
             MatrixClaimBlock(
                 claim=claim,
@@ -924,6 +956,8 @@ def build_claim_chart(
             if not isinstance(sim, (int, float)):
                 sim = row.get('calculated_similarity_score')
             sim_f = float(sim) if isinstance(sim, (int, float)) else None
+            if sim_f is None or sim_f < REPORT_MIN_SIMILARITY:
+                continue
             note = _note_text(notes_map, f'claim_chart:{hit.entry_id}:{idx_i}')
             if note:
                 attorney_notes.append(f'claim {idx_i + 1} - {hit.entry_id} : {note}')
@@ -932,7 +966,7 @@ def build_claim_chart(
                 ref_claim=ref_text or '—',
                 inf_claim=inf_text or '—',
                 similarity=sim_f,
-                justification=_clean_text(row.get('justification')),
+                justification=sanitize_report_justification(row.get('justification')),
                 note=note,
             ))
     else:
@@ -949,6 +983,8 @@ def build_claim_chart(
                 if not isinstance(sim, (int, float)):
                     sim = row.get('similarity_score')
                 sim_f = float(sim) if isinstance(sim, (int, float)) else None
+                if sim_f is None or sim_f < REPORT_MIN_SIMILARITY:
+                    continue
                 note = (
                     _note_text(notes_map, f'claim_chart:{hit.entry_id}:{idx_i}')
                     or _note_text(notes_map, f'claim_matrix:{hit.entry_id}:{idx_i}')
@@ -960,7 +996,7 @@ def build_claim_chart(
                     ref_claim=ref_text or '—',
                     inf_claim=inf_text or '—',
                     similarity=sim_f,
-                    justification=_clean_text(row.get('justification')),
+                    justification=sanitize_report_justification(row.get('justification')),
                     note=note,
                 ))
 

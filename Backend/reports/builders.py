@@ -10,10 +10,11 @@ from io import BytesIO
 from typing import Dict, List, Optional, Sequence, Tuple
 
 try:
-    from PyPDF2 import PdfMerger, PdfReader
+    from PyPDF2 import PdfMerger, PdfReader, PdfWriter
 except Exception:  # pragma: no cover
     PdfMerger = None
     PdfReader = None
+    PdfWriter = None
 
 from reports import styles as S
 from reports.components import (
@@ -123,8 +124,6 @@ def _story_single_hit_body(
         claim_notes=hit.claim_notes,
     ))
 
-    width = available_content_width(S.PAGE_PORTRAIT)
-
     if include_matrix:
         matrix = build_matrix(
             case,
@@ -132,12 +131,19 @@ def _story_single_hit_body(
             notes_map,
             single_hit_notes_column=True,
         )
+        # Claim Matrix always landscape; title + table start together on a new page.
+        story.append(NextPageTemplate('landscape'))
+        story.append(PageBreak())
+        width = available_content_width(S.PAGE_LANDSCAPE)
         story.extend(claim_matrix_section(matrix, styles, available_width=width))
         # When notes are in-column we skip the under-matrix attorney block for single-hit;
         # otherwise (no notes column) still emit under-matrix notes if any.
         if not matrix.include_notes_column and matrix.attorney_notes:
             story.extend(attorney_notes_section(matrix.attorney_notes, styles))
+        story.append(NextPageTemplate('portrait'))
+        story.append(PageBreak())
 
+    width = available_content_width(S.PAGE_PORTRAIT)
     story.append(Marker(chart_marker, state))
     chart = build_claim_chart(case, entry, notes_map)
     story.extend(claim_chart_section(chart, styles, available_width=width))
@@ -155,27 +161,21 @@ def _story_full_matrix(
     matrix_marker: str,
 ) -> List:
     matrix = build_matrix(case, entries, notes_map, single_hit_notes_column=False)
-    use_landscape = len(matrix.hits) > S.LANDSCAPE_HIT_THRESHOLD
     story: List = []
     notes_flowables = attorney_notes_section(matrix.attorney_notes, styles)
 
-    if use_landscape:
-        story.append(NextPageTemplate('landscape'))
+    # Full claim matrix always landscape; starts on its own page with title.
+    story.append(NextPageTemplate('landscape'))
+    story.append(PageBreak())
+    story.append(Marker(matrix_marker, state))
+    width = available_content_width(S.PAGE_LANDSCAPE)
+    story.extend(claim_matrix_section(matrix, styles, available_width=width))
+    # Switch back to portrait for following content. Only force a page break
+    # when there are attorney notes to show — otherwise the next chapter's
+    # PageBreak would leave a blank portrait page after the matrix.
+    story.append(NextPageTemplate('portrait'))
+    if notes_flowables:
         story.append(PageBreak())
-        story.append(Marker(matrix_marker, state))
-        width = available_content_width(S.PAGE_LANDSCAPE)
-        story.extend(claim_matrix_section(matrix, styles, available_width=width))
-        # Switch back to portrait for following content. Only force a page break
-        # when there are attorney notes to show — otherwise the next chapter's
-        # PageBreak would leave a blank portrait page after the matrix.
-        story.append(NextPageTemplate('portrait'))
-        if notes_flowables:
-            story.append(PageBreak())
-            story.extend(notes_flowables)
-    else:
-        story.append(Marker(matrix_marker, state))
-        width = available_content_width(S.PAGE_PORTRAIT)
-        story.extend(claim_matrix_section(matrix, styles, available_width=width))
         story.extend(notes_flowables)
     return story
 
@@ -281,22 +281,42 @@ def _story_single_hit_report(
     include_in_index: bool = False,
     header_title: Optional[str] = None,
     appendix_notes_by_id: Optional[Dict[str, List[str]]] = None,
+    patent_info_in_content: bool = True,
 ) -> List:
+    """
+    Single-hit body.
+
+    When ``patent_info_in_content`` is False, the reference patent block is
+    omitted — callers put it on an unnumbered cover, then this story starts
+    at reference claims.
+    """
     styles = state.styles
     appendix_notes_by_id = appendix_notes_by_id or {}
     story: List = []
     if header_title:
         story.append(SetHeaderTitle(state, header_title))
     ref_marker = f'{marker_prefix}ref'
-    if include_in_index and index_entries is not None:
-        index_entries.append(IndexEntry(
-            entry_id=patent.patent_id,
-            title=patent.title,
-            level=0,
-            marker=ref_marker,
-        ))
-    story.extend(_story_patent_block(patent, styles, state, ref_marker))
-    story.extend(_story_ref_claims(patent, case, styles))
+    claims_marker = f'{marker_prefix}claims'
+    if patent_info_in_content:
+        if include_in_index and index_entries is not None:
+            index_entries.append(IndexEntry(
+                entry_id=patent.patent_id,
+                title=patent.title,
+                level=0,
+                marker=ref_marker,
+            ))
+        story.extend(_story_patent_block(patent, styles, state, ref_marker))
+        story.extend(_story_ref_claims(patent, case, styles))
+    else:
+        if include_in_index and index_entries is not None:
+            index_entries.append(IndexEntry(
+                entry_id=patent.patent_id,
+                title=patent.title,
+                level=0,
+                marker=claims_marker,
+            ))
+        story.append(Marker(claims_marker, state))
+        story.extend(_story_ref_claims(patent, case, styles))
 
     hit = extract_hit(entry, notes_map=notes_map)
     hit_marker = f'{marker_prefix}hit:{hit.entry_id}'
@@ -333,12 +353,89 @@ def _pdf_page_count(pdf_bytes: bytes) -> int:
     return len(PdfReader(BytesIO(pdf_bytes)).pages)
 
 
+def _page_content_stream_len(page) -> int:
+    """Byte length of a page's content stream(s) — cheap blank-page signal."""
+    try:
+        contents = page.get('/Contents')
+        if contents is None:
+            return 0
+        if hasattr(contents, 'get_object'):
+            contents = contents.get_object()
+        if isinstance(contents, list):
+            total = 0
+            for c in contents:
+                obj = c.get_object() if hasattr(c, 'get_object') else c
+                data = obj.get_data() if hasattr(obj, 'get_data') else b''
+                total += len(data or b'')
+            return total
+        data = contents.get_data() if hasattr(contents, 'get_data') else b''
+        return len(data or b'')
+    except Exception:
+        return -1
+
+
+def _page_looks_blank(page) -> bool:
+    """
+    True when a page has header/footer chrome only (no real body content).
+    Uses content-stream size + image count (avoids slow/hanging extract_text).
+    """
+    stream_len = _page_content_stream_len(page)
+    img_count = 0
+    try:
+        resources = page.get('/Resources')
+        if resources is not None:
+            resources = resources.get_object() if hasattr(resources, 'get_object') else resources
+            xobj = resources.get('/XObject') if resources else None
+            if xobj is not None:
+                xobj = xobj.get_object() if hasattr(xobj, 'get_object') else xobj
+                for _k, v in (xobj or {}).items():
+                    obj = v.get_object() if hasattr(v, 'get_object') else v
+                    if str(obj.get('/Subtype', '')) == '/Image':
+                        img_count += 1
+    except Exception:
+        pass
+
+    # Real body pages have meaningful drawing ops and/or multiple images.
+    # Chrome-only pages: tiny header/footer operators + at most the footer logo.
+    # Keep threshold low — a single paragraph page can be well under 2KB.
+    if stream_len < 0:
+        return False  # unknown — keep the page
+    if img_count > 1:
+        return False
+    return stream_len < 600 and img_count <= 1
+
+
+def _strip_blank_pages(pdf_bytes: bytes) -> bytes:
+    """Remove pages that have no real body content (post-build safety net)."""
+    if not pdf_bytes or PdfReader is None or PdfWriter is None:
+        return pdf_bytes
+    try:
+        reader = PdfReader(BytesIO(pdf_bytes))
+    except Exception:
+        return pdf_bytes
+    if len(reader.pages) <= 1:
+        return pdf_bytes
+
+    writer = PdfWriter()
+    kept = 0
+    for page in reader.pages:
+        if _page_looks_blank(page):
+            continue
+        writer.add_page(page)
+        kept += 1
+    if kept == 0 or kept == len(reader.pages):
+        return pdf_bytes
+    out = BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
 def _merge_pdfs(parts: Sequence[bytes]) -> bytes:
     if PdfMerger is None:
         # Fallback: return last non-empty part
         for p in reversed(parts):
             if p:
-                return p
+                return _strip_blank_pages(p)
         return b''
     merger = PdfMerger()
     for part in parts:
@@ -348,7 +445,7 @@ def _merge_pdfs(parts: Sequence[bytes]) -> bytes:
     out = BytesIO()
     merger.write(out)
     merger.close()
-    return out.getvalue()
+    return _strip_blank_pages(out.getvalue())
 
 
 def _build_index_pdf(
@@ -379,14 +476,25 @@ def _build_index_pdf(
     return build_pdf(story, index_state, first_template='portrait')
 
 
-def _build_patent_info_cover_pdf(patent, header_title: str, header_date: str) -> bytes:
-    """Unnumbered cover with reference patent information."""
+def _build_patent_info_cover_pdf(
+    patent,
+    header_title: str,
+    header_date: str,
+    *,
+    report_title: Optional[str] = None,
+) -> bytes:
+    """Unnumbered cover with reference patent information + cover logo."""
     state = ReportState()
     state.header_title = header_title
     state.header_date = header_date
     state.show_header = False
     state.show_page_number = False
-    story = list(patent_info_section(patent, state.styles))
+    story = list(patent_info_section(
+        patent,
+        state.styles,
+        report_title=report_title,
+        include_cover_logo=True,
+    ))
     return build_pdf(story, state, first_template='cover')
 
 
@@ -421,14 +529,22 @@ def build_patent_vs_infringement_report(
     state.show_page_number = True
     state.page_offset = 0
 
+    # Cover (unnumbered): report title + reference patent information + logo
+    cover_pdf = _build_patent_info_cover_pdf(
+        patent,
+        state.header_title,
+        state.header_date,
+        report_title='Individual Analysis Report',
+    )
+
     story = _story_single_hit_report(
         case, patent, entry, notes_map, state,
         appendix_notes_by_id=appendix_notes_by_id,
+        patent_info_in_content=False,
     )
     body_pdf = build_pdf(story, state)
-    if not appendix_parts:
-        return body_pdf
-    return _merge_pdfs([body_pdf, *appendix_parts])
+    parts = [cover_pdf, body_pdf, *appendix_parts]
+    return _merge_pdfs(parts)
 
 
 def build_products_patents_infringements_report(
@@ -484,9 +600,20 @@ def build_products_patents_infringements_report(
     state.header_title = header_title_hit_kind(patent.patent_id, kind_for_header)
     state.header_date = format_header_date()
 
-    # Cover (unnumbered): reference patent information
+    kind_key = str(hit_kind or '').strip().lower()
+    if kind_key in ('patent', 'patents'):
+        cover_report_title = 'Patent Analysis Report'
+    elif kind_key in ('product', 'products'):
+        cover_report_title = 'Product Analysis Report'
+    else:
+        cover_report_title = 'Product Analysis Report'
+
+    # Cover (unnumbered): report title + reference patent information + logo
     cover_pdf = _build_patent_info_cover_pdf(
-        patent, state.header_title, state.header_date,
+        patent,
+        state.header_title,
+        state.header_date,
+        report_title=cover_report_title,
     )
 
     # Content starts at reference claims (patent info already on cover)

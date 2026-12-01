@@ -22,6 +22,12 @@ INK2 = colors.HexColor('#52524C')
 INK3 = colors.HexColor('#8C8C84')
 RULE = colors.Color(13 / 255, 40 / 255, 24 / 255, alpha=0.12)
 WHITE = colors.white
+RED = colors.HexColor('#B91C1C')
+# Soft fills for tick / cross cells (UI --acc-soft / --red-soft)
+TICK_FILL = colors.Color(46 / 255, 125 / 255, 50 / 255, alpha=0.12)
+TICK_TEXT = DEEP
+CROSS_FILL = colors.Color(185 / 255, 28 / 255, 28 / 255, alpha=0.10)
+CROSS_TEXT = RED
 
 # Matrix / chart border — menu-bar dark green
 TABLE_BORDER = DEEP
@@ -30,8 +36,20 @@ TABLE_BORDER_WIDTH = 0.8
 # Tick when similarity >= this (matches high-risk dashboard threshold)
 MATCH_TICK_THRESHOLD = 0.8
 
-# Switch full claim matrix to landscape when hit count exceeds this
-LANDSCAPE_HIT_THRESHOLD = 7
+# Report-only: similarity listing / averages ignore scores below this (storage unchanged).
+REPORT_MIN_SIMILARITY = 0.70
+
+# Entry-metadata score badge (≥ this → green, else red)
+ENTRY_SCORE_HIGHLIGHT_THRESHOLD = 0.70
+# meta_value is 9pt → badge ~2.5×
+ENTRY_SCORE_FONT_SIZE = 22.5
+ENTRY_SCORE_CORNER_RADIUS = 6
+# Fixed gap between left meta stack and score badge (centered cluster)
+ENTRY_META_GAP = 7.5 * mm
+ENTRY_SCORE_BADGE_WIDTH = 32 * mm
+
+# Claim matrices always use landscape (threshold kept for callers; 0 = always).
+LANDSCAPE_HIT_THRESHOLD = 0
 
 PAGE_PORTRAIT = A4
 PAGE_LANDSCAPE = landscape(A4)
@@ -41,8 +59,10 @@ MARGIN_RIGHT = 18 * mm
 MARGIN_TOP = 22 * mm
 MARGIN_BOTTOM = 18 * mm
 
-WATERMARK_TEXT = 'Patent Gap AI'
+WATERMARK_TEXT = 'Patent Gap AI'  # used only to size footer logo width
 BRAND_NAME = 'Patent Gap AI'
+FOOTER_LOGO_FONT_SIZE = 7.5
+COVER_LOGO_OPACITY = 0.65  # cover logo below content (flowable)
 
 # Header/footer band
 HEADER_HEIGHT = 14 * mm
@@ -85,6 +105,7 @@ def build_paragraph_styles():
             leading=12,
             textColor=INK,
             alignment=TA_CENTER,
+            backColor=None,  # cover patent info sits over watermark
         ),
         'claim': ParagraphStyle(
             'PGClaim',
@@ -133,6 +154,7 @@ def build_paragraph_styles():
             alignment=TA_CENTER,
             spaceBefore=10,
             spaceAfter=6,
+            backColor=None,
         ),
         'hero_id': ParagraphStyle(
             'PGHeroId',
@@ -144,6 +166,7 @@ def build_paragraph_styles():
             alignment=TA_CENTER,
             spaceBefore=4,
             spaceAfter=4,
+            backColor=None,
         ),
         'hero_title': ParagraphStyle(
             'PGHeroTitle',
@@ -155,6 +178,7 @@ def build_paragraph_styles():
             alignment=TA_CENTER,
             spaceBefore=2,
             spaceAfter=12,
+            backColor=None,
         ),
         'meta_label': ParagraphStyle(
             'PGMetaLabel',
@@ -164,6 +188,7 @@ def build_paragraph_styles():
             leading=10,
             textColor=INK3,
             alignment=TA_CENTER,
+            backColor=None,
         ),
         'meta_value': ParagraphStyle(
             'PGMetaValue',
@@ -173,6 +198,7 @@ def build_paragraph_styles():
             leading=12,
             textColor=INK,
             alignment=TA_CENTER,
+            backColor=None,
         ),
         'table_cell': ParagraphStyle(
             'PGTableCell',
@@ -210,6 +236,7 @@ def build_paragraph_styles():
             textColor=DEEP,
             alignment=TA_CENTER,
             spaceAfter=16,
+            backColor=None,  # transparent so cover watermark shows through
         ),
         'cover_subtitle': ParagraphStyle(
             'PGCoverSubtitle',
@@ -220,6 +247,7 @@ def build_paragraph_styles():
             textColor=INK2,
             alignment=TA_CENTER,
             spaceAfter=24,
+            backColor=None,
         ),
         'cover_meta': ParagraphStyle(
             'PGCoverMeta',
@@ -229,6 +257,7 @@ def build_paragraph_styles():
             leading=14,
             textColor=INK,
             alignment=TA_CENTER,
+            backColor=None,
         ),
         'index_entry': ParagraphStyle(
             'PGIndexEntry',
