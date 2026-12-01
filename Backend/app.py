@@ -2822,7 +2822,11 @@ def api_create_folder():
   if len(folder_name.strip()) == 0:
     return jsonify({'success': False, 'message': 'Folder name cannot be empty'}), 400  
 
-  folder_id = model_create_folder(user_id, folder_name, viewers, editors, cases)
+  try:
+    folder_id = model_create_folder(user_id, folder_name, viewers, editors, cases)
+  except ValueError as e:
+    return jsonify({'success': False, 'message': str(e)}), 400
+
   creator_folders = list(creator_profile.get('folders') or [])
   if folder_id not in creator_folders:
     creator_folders.append(folder_id)
@@ -3290,7 +3294,7 @@ def api_add_case_to_folder(folder_id):
     return jsonify({'success': False, 'message': 'Case not found'}), 404
 
   try:
-    add_case_flag = model_add_case_to_folder(folder_id, case_id)
+    add_case_flag = model_add_case_to_folder(folder_id, case_id, user_id)
     if not add_case_flag:
       return jsonify({
         'success': False,
@@ -3298,19 +3302,6 @@ def api_add_case_to_folder(folder_id):
         }), 400
   except ValueError as e:
     return jsonify({'success': False, 'message': str(e)}), 400
-
-  case_folders = list(case_data.get('folders') or [])
-  if folder_id not in case_folders:
-    case_folders.append(folder_id)
-  update_body = {
-    'folders': case_folders,
-  }
-  update_result = update_case(case_id, update_body)
-  if not update_result.get('success'):
-    return jsonify({
-      'success': False,
-      'message': update_result.get('message', 'Failed to update case')
-      }), 500
 
   return jsonify({
     'success': True,
@@ -3363,27 +3354,14 @@ def api_remove_case_from_folder(folder_id):
     return jsonify({'success': False, 'message': 'Case not found'}), 404
 
   try:
-    add_case_flag = model_remove_case_from_folder(folder_id, case_id)
-    if not add_case_flag:
+    remove_case_flag = model_remove_case_from_folder(folder_id, case_id, user_id)
+    if not remove_case_flag:
       return jsonify({
         'success': False,
         'message': 'Failed to remove case from folder'
         }), 400
   except ValueError as e:
     return jsonify({'success': False, 'message': str(e)}), 400
-
-  case_folders = list(case_data.get('folders') or [])
-  if folder_id in case_folders:
-    case_folders.remove(folder_id)
-  update_body = {
-    'folders': case_folders,
-  }
-  update_result = update_case(case_id, update_body)
-  if not update_result.get('success'):
-    return jsonify({
-      'success': False,
-      'message': update_result.get('message', 'Failed to update case')
-      }), 500
 
   return jsonify({
     'success': True,

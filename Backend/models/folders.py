@@ -26,7 +26,9 @@ def __add_folder_to_case(case_id: str, folder_id: str):
     if folder_id not in folders:
         folders.append(folder_id)
     update_flag = update_case(case_id, {__case_folders_key: folders})
-    return update_flag
+    if not (isinstance(update_flag, dict) and update_flag.get('success')):
+        return False
+    return True
 
 def __remove_folder_from_case(case_id: str, folder_id: str):
     """
@@ -125,6 +127,11 @@ def create_folder(user_id: str, folder_name: str, viewers: list[str], editors: l
         'cases': cases_list,
     }
     addDataById(connect_to_database(), getFolderDatabaseName(), folder_data)
+    # Keep case.folders in sync so patents leave "unsorted".
+    for case_id in cases_list:
+        add_folder_to_case_flag = __add_folder_to_case(case_id, folder_id)
+        if not add_folder_to_case_flag:
+            raise ValueError(f"Failed to add folder: {folder_id} to case: {case_id}")
     return folder_id
 
 def rename_folder(folder_id: str, new_name: str, user_id: str):
