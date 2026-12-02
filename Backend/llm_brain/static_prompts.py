@@ -298,7 +298,7 @@ Rules:
 
 PERFORM_GOOGLE_SEARCH_PROMPT = """
 I am providing you with a search string.
-Perform a google search with the search string.
+You MUST use the Google Search tool for this request. Do not answer from memory alone.
 
 Priority product source domains (prefer results from these sites when relevant):
 <priority_target_sources_replacement>
@@ -316,6 +316,7 @@ Return the results in the following format:
 }
 Rules:
 - Do not include any other text or comments.
+- You MUST invoke the Google Search tool before returning URLs.
 - Return up to <max_results_replacement> distinct product results.
 - Prefer results from the priority product source domains listed above, and from the companies/websites in the search context when provided.
 - Return commercially available products, equipment, software platforms, or services that may read on the search topic — prefer manufacturer/vendor product pages over big-box marketplaces.
@@ -337,6 +338,7 @@ Here's is the search string to perform the google search:
 
 PERFORM_GOOGLE_SEARCH_FROM_CLAIMS_PROMPT = """
 You are performing a Google product search to find live products, equipment, software, or services that may read on the reference claims below.
+You MUST use the Google Search tool for this request. Do not answer from memory alone.
 
 Product name to search for:
 <product_name_replacement>
@@ -369,6 +371,7 @@ Return the results in the following format:
 }
 Rules:
 - Do not include any other text or comments.
+- You MUST invoke the Google Search tool before returning URLs.
 - Return up to <max_results_replacement> distinct product results.
 - Strongly prefer results from the companies and websites listed above when they match the reference claims.
 - Also consider priority product source domains (vendor/manufacturer sites) when relevant to the technology.
