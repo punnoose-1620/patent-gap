@@ -1,8 +1,12 @@
 import copy
 import json
 import random
+import re
 import threading
 import time
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
 from google import genai
 from google.genai import types
 from google.genai import errors as genai_errors
@@ -68,6 +72,243 @@ def _rename_schema_keys_for_api(schema: dict) -> dict:
     schema.pop("required", None)
     return schema
 
+
+_GOOGLE_REDIRECT_HOST_MARKERS = (
+    "vertexaisearch.cloud.google.com",
+    "grounding-api-redirect",
+)
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>\]\)]+", re.IGNORECASE)
+
+
+def _google_search_tool() -> types.Tool:
+    return types.Tool(google_search=types.GoogleSearch())
+
+
+def _normalize_url_for_grounding(url: str) -> str:
+    text = (url or "").strip()
+    if not text:
+        return ""
+    parsed = urlparse(text)
+    scheme = (parsed.scheme or "https").lower()
+    netloc = (parsed.netloc or "").lower()
+    path = (parsed.path or "").rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _host_from_url(url: str) -> str:
+    host = (urlparse(url or "").netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def _is_google_grounding_redirect(url: str) -> bool:
+    lowered = (url or "").lower()
+    return any(marker in lowered for marker in _GOOGLE_REDIRECT_HOST_MARKERS)
+
+
+def _host_from_grounding_title(title: str) -> str:
+    """Grounding chunk titles are often bare hostnames like 'permobil.com'."""
+    text = (title or "").strip().lower()
+    if not text:
+        return ""
+    if "://" in text:
+        return _host_from_url(text)
+    text = text.split("/")[0].strip()
+    if text.startswith("www."):
+        text = text[4:]
+    if "." in text and " " not in text:
+        return text
+    return ""
+
+
+def _resolve_grounding_redirect(url: str, timeout_s: float = 8.0) -> str:
+    """Follow Google grounding redirect URIs to the cited page when possible."""
+    if not url or not _is_google_grounding_redirect(url):
+        return url
+    try:
+        req = Request(
+            url,
+            method="GET",
+            headers={"User-Agent": "Mozilla/5.0 PatentGapGrounding/1.0"},
+        )
+        with urlopen(req, timeout=timeout_s) as resp:
+            final = getattr(resp, "geturl", lambda: url)()
+            return (final or url).strip() or url
+    except Exception as e:
+        print(
+            f"LOG: Could not resolve grounding redirect {url!r}: {e}",
+            flush=True,
+        )
+        return url
+
+
+def _extract_grounding_web_hits(response) -> list[dict]:
+    """
+    Pull unique web hits from grounding_metadata.
+
+    Returns dicts: url, title, website_name, description, host.
+    Google redirect URIs are resolved to final URLs when possible.
+    """
+    hits: list[dict] = []
+    seen: set[str] = set()
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        if not candidates:
+            return hits
+        meta = getattr(candidates[0], "grounding_metadata", None)
+        if not meta:
+            return hits
+        queries = getattr(meta, "web_search_queries", None) or []
+        if queries:
+            print(
+                f"LOG: Gemini grounded web_search_queries={list(queries)}",
+                flush=True,
+            )
+        chunks = getattr(meta, "grounding_chunks", None) or []
+        for chunk in chunks:
+            web = getattr(chunk, "web", None)
+            if not web:
+                continue
+            raw_uri = (getattr(web, "uri", None) or "").strip()
+            title = (getattr(web, "title", None) or "").strip()
+            if not raw_uri and not title:
+                continue
+            resolved = _resolve_grounding_redirect(raw_uri) if raw_uri else ""
+            url = resolved or raw_uri
+            host = _host_from_url(url)
+            if not host or _is_google_grounding_redirect(url):
+                host = _host_from_grounding_title(title) or host
+            if not url and host:
+                url = f"https://{host}"
+            if not url:
+                continue
+            key = _normalize_url_for_grounding(url)
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append(
+                {
+                    "url": url,
+                    "title": title or host or url,
+                    "website_name": host or _host_from_url(url) or title or url,
+                    "description": title or url,
+                    "host": host or _host_from_url(url),
+                }
+            )
+    except Exception as e:
+        print(f"LOG: Failed to extract grounding metadata: {e}", flush=True)
+    return hits
+
+
+def _strip_markdown_json_fence(text: str) -> str:
+    cleaned = (text or "").strip()
+    if not cleaned.startswith("```"):
+        return cleaned
+    lines = cleaned.splitlines()
+    if lines:
+        lines = lines[1:]
+    if lines and lines[-1].strip().startswith("```"):
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def _parse_search_results_json(text: str) -> GoogleSearchResultsList | None:
+    cleaned = _strip_markdown_json_fence(text)
+    if not cleaned:
+        return None
+    try:
+        return GoogleSearchResultsList.model_validate_json(cleaned)
+    except Exception:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        return GoogleSearchResultsList.model_validate_json(cleaned[start : end + 1])
+    except Exception:
+        return None
+
+
+def _grounded_host_set(grounded_hits: list[dict]) -> set[str]:
+    hosts: set[str] = set()
+    for hit in grounded_hits:
+        host = (hit.get("host") or _host_from_url(hit.get("url", ""))).lower()
+        if host and not any(m in host for m in _GOOGLE_REDIRECT_HOST_MARKERS):
+            hosts.add(host)
+        title_host = _host_from_grounding_title(hit.get("title", ""))
+        if title_host:
+            hosts.add(title_host)
+    return hosts
+
+
+def _url_is_grounded(url: str, grounded_hits: list[dict], allowed_hosts: set[str]) -> bool:
+    norm = _normalize_url_for_grounding(url)
+    if not norm:
+        return False
+    for hit in grounded_hits:
+        if _normalize_url_for_grounding(hit.get("url", "")) == norm:
+            return True
+    host = _host_from_url(url)
+    return bool(host and host in allowed_hosts)
+
+
+def _filter_results_to_grounded(
+    results: list[GoogleSearchResults],
+    grounded_hits: list[dict],
+) -> list[GoogleSearchResults]:
+    allowed_hosts = _grounded_host_set(grounded_hits)
+    kept: list[GoogleSearchResults] = []
+    skipped = 0
+    for result in results or []:
+        if _url_is_grounded(result.url, grounded_hits, allowed_hosts):
+            kept.append(result)
+        else:
+            skipped += 1
+    if skipped:
+        print(
+            f"LOG: Dropped {skipped} ungrounded Gemini URL(s); kept={len(kept)}",
+            flush=True,
+        )
+    return kept
+
+
+def _results_from_grounding_hits(
+    grounded_hits: list[dict],
+    max_results: int,
+) -> list[GoogleSearchResults]:
+    out: list[GoogleSearchResults] = []
+    for hit in grounded_hits:
+        url = (hit.get("url") or "").strip()
+        if not url or _is_google_grounding_redirect(url):
+            continue
+        out.append(
+            GoogleSearchResults(
+                title=(hit.get("title") or url)[:500],
+                url=url,
+                website_name=(hit.get("website_name") or _host_from_url(url) or url)[:200],
+                description=(hit.get("description") or hit.get("title") or url)[:1000],
+            )
+        )
+        if len(out) >= max_results:
+            break
+    return out
+
+
+def _urls_from_response_text(text: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _URL_IN_TEXT_RE.findall(text or ""):
+        url = match.rstrip(".,;)")
+        key = _normalize_url_for_grounding(url)
+        if not key or key in seen or _is_google_grounding_redirect(url):
+            continue
+        seen.add(key)
+        found.append(url)
+    return found
+
+
 class Gemini:
     instance: 'Gemini' = None
     apiKey:str
@@ -79,6 +320,74 @@ class Gemini:
         self._client = genai.Client(
             api_key=self.apiKey,
             http_options=types.HttpOptions(api_version='v1beta'),
+        )
+
+    def _grounded_google_search_results(
+        self,
+        final_prompt: str,
+        model_name: str,
+        max_results: int,
+    ) -> list[GoogleSearchResults]:
+        """
+        Run Google Search grounding (tool), then return only grounded URLs.
+
+        Structured JSON schema is intentionally NOT combined with the search tool
+        on gemini-2.5 (API rejects controlled generation + google_search). We:
+          1) call with tools=[google_search]
+          2) require grounding_metadata hits
+          3) prefer prompt-JSON results filtered to grounded hosts/URLs
+          4) else build results from resolved grounding chunks
+        """
+        response = self._client.models.generate_content(
+            model=model_name,
+            contents=final_prompt,
+            config=types.GenerateContentConfig(
+                tools=[_google_search_tool()],
+            ),
+        )
+        grounded_hits = _extract_grounding_web_hits(response)
+        print(
+            f"LOG: Gemini grounding returned {len(grounded_hits)} unique URL(s)",
+            flush=True,
+        )
+        if not grounded_hits:
+            raise ValueError(
+                "Google Search tool returned no grounding_metadata URLs; "
+                "refusing ungrounded guessed results"
+            )
+
+        response_text = getattr(response, "text", None) or ""
+        parsed = _parse_search_results_json(response_text)
+        if parsed and parsed.results:
+            filtered = _filter_results_to_grounded(parsed.results, grounded_hits)
+            if filtered:
+                return filtered[:max_results]
+
+        from_chunks = _results_from_grounding_hits(grounded_hits, max_results)
+        if from_chunks:
+            return from_chunks
+
+        allowed_hosts = _grounded_host_set(grounded_hits)
+        text_results: list[GoogleSearchResults] = []
+        for url in _urls_from_response_text(response_text):
+            if not _url_is_grounded(url, grounded_hits, allowed_hosts):
+                continue
+            host = _host_from_url(url)
+            text_results.append(
+                GoogleSearchResults(
+                    title=host or url,
+                    url=url,
+                    website_name=host or url,
+                    description=url,
+                )
+            )
+            if len(text_results) >= max_results:
+                break
+        if text_results:
+            return text_results
+
+        raise ValueError(
+            "Grounding metadata present but no usable product URLs after filtering"
         )
 
     def extract_patent_metadata(
@@ -355,19 +664,24 @@ class Gemini:
             final_prompt += "\n\nYour previous response failed validation with the error message: " + error_message + "\n"
             final_prompt += "Do not repeat the same mistake and try again."
 
-        response = self._client.models.generate_content(
-            model=model_name,
-            contents=final_prompt,
-            config={
-                "response_mime_type": "application/json",
-                "response_json_schema": GoogleSearchResultsList.model_json_schema(),
-            },
-        )
-        wrapper = GoogleSearchResultsList.model_validate_json(response.text)
-        validated, error_message = wrapper.validate_google_search_results_list()
-        if not validated:
+        try:
+            results = self._grounded_google_search_results(
+                final_prompt=final_prompt,
+                model_name=model_name,
+                max_results=max_results,
+            )
+            wrapper = GoogleSearchResultsList(results=results)
+            validated, error_message = wrapper.validate_google_search_results_list()
+            if not validated:
+                raise ValueError(error_message)
+            return wrapper.results
+        except Exception as e:
+            error_message = str(e)
             if count >= MAX_ATTEMPTS:
-                raise Exception(f"Google_Search_Error: Failed to perform Google search after {MAX_ATTEMPTS} attempts.\n\t{error_message}")
+                raise Exception(
+                    f"Google_Search_Error: Failed to perform Google search after "
+                    f"{MAX_ATTEMPTS} attempts.\n\t{error_message}"
+                )
             time.sleep(DEFAULT_LLM_DELAY)
             return self.perform_google_search(
                 search_string=search_string,
@@ -375,9 +689,8 @@ class Gemini:
                 priority_target_sources=priority_target_sources,
                 model_name=model_name,
                 count=count + 1,
-                error_message=error_message
+                error_message=error_message,
             )
-        return wrapper.results
 
     def perform_google_search_from_claims(
         self,
@@ -457,20 +770,23 @@ class Gemini:
             )
             final_prompt += "Do not repeat the same mistake and try again."
 
-        response = self._client.models.generate_content(
-            model=model_name,
-            contents=final_prompt,
-            config={
-                "response_mime_type": "application/json",
-                "response_json_schema": GoogleSearchResultsList.model_json_schema(),
-            },
-        )
-        wrapper = GoogleSearchResultsList.model_validate_json(response.text)
-        validated, error_message = wrapper.validate_google_search_results_list()
-        if not validated:
+        try:
+            results = self._grounded_google_search_results(
+                final_prompt=final_prompt,
+                model_name=model_name,
+                max_results=max_results,
+            )
+            wrapper = GoogleSearchResultsList(results=results)
+            validated, error_message = wrapper.validate_google_search_results_list()
+            if not validated:
+                raise ValueError(error_message)
+            return wrapper.results
+        except Exception as e:
+            error_message = str(e)
             if count >= MAX_ATTEMPTS:
                 raise Exception(
-                    f"Google_Search_Error: Failed to perform Google search after {MAX_ATTEMPTS} attempts.\n\t{error_message}"
+                    f"Google_Search_Error: Failed to perform Google search after "
+                    f"{MAX_ATTEMPTS} attempts.\n\t{error_message}"
                 )
             time.sleep(DEFAULT_LLM_DELAY)
             return self.perform_google_search_from_claims(
@@ -482,8 +798,8 @@ class Gemini:
                 model_name=model_name,
                 count=count + 1,
                 error_message=error_message,
+                previous_errors=previous_errors,
             )
-        return wrapper.results
 
     def isolate_product_target_sources(
         self,
