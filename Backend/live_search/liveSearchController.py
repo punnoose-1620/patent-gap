@@ -359,7 +359,13 @@ def extract_product_search_features(
         seen.add(key)
         features.append(cleaned)
 
-    for entry in claims or []:
+    # Accept list[claim] or dict[index -> claim] (Mongo case.claims shape).
+    if isinstance(claims, dict):
+        claim_iter = list(claims.values())
+    else:
+        claim_iter = list(claims or [])
+
+    for entry in claim_iter:
         raw_feats = None
         if isinstance(entry, dict):
             raw_feats = entry.get("features")

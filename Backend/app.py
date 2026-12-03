@@ -2062,16 +2062,57 @@ def start_live_similarity_analysis_for_case(case_id, user_id=None, request_data=
   market_lang_independent_claims = []
   market_lang_core_claims = []
   market_lang_pivotal_claims = []
+  claim_features_map = case_data.get('claim_features') or {}
+  if not isinstance(claim_features_map, dict):
+    claim_features_map = {}
+
+  def _features_for_claim(claim_index, claim_data: dict) -> list:
+    feats = claim_data.get('features') if isinstance(claim_data, dict) else None
+    if not isinstance(feats, list) or not feats:
+      feats = (
+        claim_features_map.get(str(claim_index))
+        or claim_features_map.get(claim_index)
+        or []
+      )
+    if not isinstance(feats, list):
+      return []
+    out = []
+    for f in feats:
+      if isinstance(f, str) and f.strip():
+        out.append(f.strip())
+      elif isinstance(f, dict):
+        t = str(f.get('feature') or f.get('text') or f.get('value') or '').strip()
+        if t:
+          out.append(t)
+    return out
+
+  def _claim_entry(claim_index, text: str, features: list) -> dict:
+    entry = {'ref_claim_index': claim_index, 'text': text}
+    if features:
+      entry['features'] = features
+    return entry
 
   search_type = 'bucketed'
   if isinstance(ref_claims, list):
     search_type = 'generic'
     for i, claim in enumerate(ref_claims):
       if isinstance(claim, str) and claim.strip():
-        original_lang_asserted_claims.append({
-          'ref_claim_index': i,
-          'text': claim.strip(),
-        })
+        feats = _features_for_claim(i, {})
+        original_lang_asserted_claims.append(
+          _claim_entry(i, claim.strip(), feats)
+        )
+      elif isinstance(claim, dict):
+        text = (
+          claim.get('documented_claim')
+          or claim.get('text')
+          or claim.get('market_language_claim')
+          or ''
+        )
+        text = text.strip() if isinstance(text, str) else ''
+        if text:
+          original_lang_asserted_claims.append(
+            _claim_entry(i, text, _features_for_claim(i, claim))
+          )
   if isinstance(ref_claims, dict):
     for key, claimData in ref_claims.items():
       if not isinstance(claimData, dict):
@@ -2082,26 +2123,27 @@ def start_live_similarity_analysis_for_case(case_id, user_id=None, request_data=
         claim_index = key
       documented = (claimData.get('documented_claim', '') or '').strip()
       market = (claimData.get('market_language_claim', '') or '').strip()
+      feats = _features_for_claim(claim_index, claimData)
       if claimData.get('claim_type') == 'asserted_claim':
         if documented:
-          original_lang_asserted_claims.append({'ref_claim_index': claim_index, 'text': documented})
+          original_lang_asserted_claims.append(_claim_entry(claim_index, documented, feats))
         if market:
-          market_lang_asserted_claims.append({'ref_claim_index': claim_index, 'text': market})
+          market_lang_asserted_claims.append(_claim_entry(claim_index, market, feats))
       elif claimData.get('claim_type') == 'independent_claim':
         if documented:
-          original_lang_independent_claims.append({'ref_claim_index': claim_index, 'text': documented})
+          original_lang_independent_claims.append(_claim_entry(claim_index, documented, feats))
         if market:
-          market_lang_independent_claims.append({'ref_claim_index': claim_index, 'text': market})
+          market_lang_independent_claims.append(_claim_entry(claim_index, market, feats))
       elif claimData.get('claim_type') == 'core_claim':
         if documented:
-          original_lang_core_claims.append({'ref_claim_index': claim_index, 'text': documented})
+          original_lang_core_claims.append(_claim_entry(claim_index, documented, feats))
         if market:
-          market_lang_core_claims.append({'ref_claim_index': claim_index, 'text': market})
+          market_lang_core_claims.append(_claim_entry(claim_index, market, feats))
       elif claimData.get('claim_type') == 'pivotal_claim':
         if documented:
-          original_lang_pivotal_claims.append({'ref_claim_index': claim_index, 'text': documented})
+          original_lang_pivotal_claims.append(_claim_entry(claim_index, documented, feats))
         if market:
-          market_lang_pivotal_claims.append({'ref_claim_index': claim_index, 'text': market})
+          market_lang_pivotal_claims.append(_claim_entry(claim_index, market, feats))
 
   update_case(case_id, {
     'product_analysis_time_taken': '',
