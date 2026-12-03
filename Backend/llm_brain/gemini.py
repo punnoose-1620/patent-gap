@@ -743,16 +743,29 @@ class Gemini:
         error_message: str = "",
         previous_errors=None,
     ):
+        """
+        Grounded product URL search.
+
+        ``reference_claims`` should be claim *feature* bullets when available
+        (callers extract features via extract_product_search_features).
+        """
         if count >= MAX_ATTEMPTS:
             raise Exception(
                 f"Google_Search_Error: Failed to perform Google search after {MAX_ATTEMPTS} attempts.\n\t{error_message}"
             )
         limitations = search_limitations or {}
-        claims_text = "\n".join(
-            claim.strip()
-            for claim in (reference_claims or [])
-            if isinstance(claim, str) and claim.strip()
-        )
+        # Prefer bulleted feature lines for grounded product search.
+        feature_lines = []
+        for claim in reference_claims or []:
+            if not isinstance(claim, str):
+                continue
+            text = claim.strip()
+            if not text:
+                continue
+            if not text.startswith("-"):
+                text = f"- {text}"
+            feature_lines.append(text)
+        claims_text = "\n".join(feature_lines)
         if not claims_text:
             return []
 

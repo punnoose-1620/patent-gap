@@ -328,6 +328,70 @@ def normalize_reference_claim_entries(claims) -> tuple[list[str], list[int]]:
             indices.append(idx)
     return texts, indices
 
+
+# Cap how many feature bullets we feed into Gemini product discovery.
+_MAX_PRODUCT_SEARCH_FEATURES = 12
+
+
+def extract_product_search_features(
+    claims,
+    max_features: int = _MAX_PRODUCT_SEARCH_FEATURES,
+) -> list[str]:
+    """
+    Prefer claim features for product discovery queries.
+
+    Falls back to claim text only when no features are present on the bucket.
+    Deduplicates case-insensitively and caps length for grounded search prompts.
+    """
+    features: list[str] = []
+    seen: set[str] = set()
+
+    def _add(text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        # Keep feature bullets short for search quality.
+        if len(cleaned) > 220:
+            cleaned = cleaned[:217].rstrip() + "..."
+        key = cleaned.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        features.append(cleaned)
+
+    for entry in claims or []:
+        raw_feats = None
+        if isinstance(entry, dict):
+            raw_feats = entry.get("features")
+        else:
+            raw_feats = getattr(entry, "features", None)
+        if isinstance(raw_feats, list):
+            for feat in raw_feats:
+                if isinstance(feat, str):
+                    _add(feat)
+                elif isinstance(feat, dict):
+                    _add(
+                        str(
+                            feat.get("feature")
+                            or feat.get("text")
+                            or feat.get("value")
+                            or ""
+                        )
+                    )
+        if len(features) >= max_features:
+            return features[:max_features]
+
+    if features:
+        return features[:max_features]
+
+    # No features available — fall back to claim texts so discovery still runs.
+    texts, _ = normalize_reference_claim_entries(claims)
+    for text in texts:
+        _add(text)
+        if len(features) >= max_features:
+            break
+    return features[:max_features]
+
 def _normalize_isolated_claims_for_import(isolated_claims):
     """Backfill missing claim fields so portfolio import validation can pass."""
     allowed = frozenset({
@@ -1377,8 +1441,13 @@ def searchProductSources(
     search_limitations = normalize_search_limitations(search_limitations)
     max_product_results = resolve_product_search_max_results(search_limitations)
     ref_texts, _ref_indices = normalize_reference_claim_entries(reference_claims)
+    # Gemini product discovery searches by claim features (not raw claim legalese).
+    search_features = extract_product_search_features(reference_claims)
     print(f"LOG: Product search max results: {max_product_results}")
-    print(f"LOG: Reference claims in bucket: {len(ref_texts)} flag={ref_claim_flag}")
+    print(
+        f"LOG: Reference claims in bucket: {len(ref_texts)} flag={ref_claim_flag}; "
+        f"search_features={len(search_features)}"
+    )
     sites_searched = {}
     product_details_list = []
     created_ids = []
@@ -1397,7 +1466,7 @@ def searchProductSources(
 
     extracted_products, discovery_errors = _discover_products_via_gemini(
         product_name,
-        ref_texts,
+        search_features or ref_texts,
         owners,
         gemini_limitations,
         max_product_results,
@@ -1442,10 +1511,10 @@ def searchProductSources(
     if not product_details_list and is_google_custom_search_configured():
         print(
             "LOG: Gemini found no products; falling back to Google Custom Search "
-            "(claim-derived terms)"
+            "(feature-derived terms)"
         )
         extracted_products = productGoogleSearch(
-            ref_texts,
+            search_features or ref_texts,
             focus_urls,
             owners=owners,
             max_results=max_product_results,

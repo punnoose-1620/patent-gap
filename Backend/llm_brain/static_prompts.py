@@ -337,13 +337,13 @@ Here's is the search string to perform the google search:
 """
 
 PERFORM_GOOGLE_SEARCH_FROM_CLAIMS_PROMPT = """
-You are performing a Google product search to find live products, equipment, software, or services that may read on the reference claims below.
+You are performing a Google product search to find live products, equipment, software, or services that implement the technical features below.
 You MUST use the Google Search tool for this request. Do not answer from memory alone.
 
-Product name to search for:
+Product name / category framing:
 <product_name_replacement>
 
-Reference claims (entire bucket — use full context for the search):
+Find commercially available products that have the following features:
 <reference_claims_replacement>
 
 Patent owners to exclude from results (do not return products sold by these assignees):
@@ -372,8 +372,10 @@ Return the results in the following format:
 Rules:
 - Do not include any other text or comments.
 - You MUST invoke the Google Search tool before returning URLs.
+- Build search queries from the feature list (and product name), not from patent claim legalese.
+- Prefer queries like product type + key capabilities/components from the features.
 - Return up to <max_results_replacement> distinct product results.
-- Strongly prefer results from the companies and websites listed above when they match the reference claims.
+- Strongly prefer results from the companies and websites listed above when they match the features.
 - Also consider priority product source domains (vendor/manufacturer sites) when relevant to the technology.
 - Return commercially available products, devices, network equipment, software platforms, or services — prefer manufacturer/vendor product and solution pages.
 - CRITICAL: Do not return product URLs from Amazon, eBay, Walmart, Target, Best Buy, Home Depot, Lowe's, or similar bot-protected retail marketplaces. Those are covered by a separate retail scraper. Prefer manufacturer, brand, and specialty-vendor pages. Ignore marketplace domains even if they appear in websites/priority lists.
@@ -386,9 +388,9 @@ Rules:
   - Do not return URLs you did not find in the search results (no fabricated deep paths unless that exact link appeared).
   - Never use placeholder or example domains (e.g. example.com).
   - If you cannot confirm a URL appeared in search results, omit that result rather than inventing a link.
-- Do not include books, music, posters, wall art, or unrelated accessories unless the claims are about those.
+- Do not include books, music, posters, wall art, or unrelated accessories unless the features are about those.
 - Exclude products from the patent owners listed above when possible.
-- Only include items directly related to the reference claims and the product name.
+- Only include items that plausibly embody the listed features and fit the product name.
 - Avoid non-product pages like /music, /books, generic news articles, or forum threads.
 """
 
