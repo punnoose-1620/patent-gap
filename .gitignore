@@ -26,7 +26,5 @@ Backend/.env
 /Backend/tester_scripts
 /Backend/testers
 /Backend/vector_store
-/tester_scripts
 mcp-rag-vector-prompt.md
-/canvases
-/.cursor
+/tester_scripts

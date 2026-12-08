@@ -406,7 +406,7 @@ def get_risk_level(infringement_percentage):
         return 'high'
     if score >= 0.7:
         return 'medium'
-    return 'low'
+        return 'low'
 
 
 def _claim_pair_score(claim) -> float | None:
@@ -1365,7 +1365,7 @@ def fetchById(app, patent_id:str, user_id:str):
                     }
                     fetch_succeeded = True
                     return returnVal, 200
-                print(f"WARNING {patent_id}: No similar cases found, falling through to USPTO → Google → FPO")
+                print(f"WARNING {patent_id}: No similar cases found, falling through to USPTO -> Google -> FPO")
             except Exception as e:
                 print(f"ERROR: Error getting similar cases: {str(e)}")
             try:
