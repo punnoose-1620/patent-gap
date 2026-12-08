@@ -130,11 +130,16 @@ Rules:
 CLAIM_ISOLATOR = """
 I am providing all the content from all documents related to a patent below.
 Extract all the claims from the documents in their original language and also translate them to market language using relevant wordings.
+For each claim, also split the documented_claim into its constituent technical/legal features (limitations / elements).
 Return the claims in the following format: List of <ISOLATED_CLAIMS_RETURN_FORMAT>
 
 Rules:
 - Do not include any other text or comments.
 - All claims must be translated to english language. Original language refers to terminology used and not the language itself.
+- Every claim must include a non-empty features list derived only from that claim's documented_claim.
+- Do not invent features that are not in the claim.
+- Do not merge unrelated elements into one feature.
+- Keep each feature concise (typically under 200 characters).
 
 Allowed values for claim_type:
 - "asserted_claim" : This specific claim is often selected for a lawsuit because a competitor's product actively infringes them.
@@ -253,9 +258,47 @@ Rules:
 - Do not include any other text or comments.
 """
 
+REGENERATE_PRODUCT_SEARCH_STRATEGY = """
+Previous product discovery rounds under the current search strategy found too few usable product pages.
+Regenerate ONE improved retail search strategy for the next discovery round.
+
+Current product name / search framing:
+<product_name_replacement>
+
+Reference claims:
+<reference_claims_replacement>
+
+Current focus companies:
+<companies_replacement>
+
+Current focus websites:
+<websites_replacement>
+
+Successful product page hosts/URLs from earlier rounds (prefer similar working sources when relevant):
+<success_urls_replacement>
+
+Failed product URLs and reasons (do not reuse these exact URLs; avoid hosts/patterns that repeatedly 403/404/block when alternatives exist):
+<failed_urls_replacement>
+
+Return JSON matching this structure:
+<response_structure_replacement>
+
+Rules:
+- Return exactly one strategy object (not a list of classes).
+- Change the search angle meaningfully: new retail_title and/or retail_keywords and/or sites_to_search versus the failed strategy.
+- retail_title: short storefront-style product name (max ~8 words). No patent jargon.
+- retail_keywords: 2 to 8 short retail search phrases (each max 6 words).
+- sites_to_search: 1 to 8 absolute base URLs (https://...) — homepage or category-root only.
+  Prefer manufacturer/brand/specialty vendors that are more likely to allow fetching.
+  Avoid repeating hosts that dominate the failed list unless no alternative exists.
+  Do not invent deep product paths, SKUs, or example.com URLs.
+- Prefer sites/angles suggested by successful URLs when present.
+- Do not include any other text or comments.
+"""
+
 PERFORM_GOOGLE_SEARCH_PROMPT = """
 I am providing you with a search string.
-Perform a google search with the search string.
+You MUST use the Google Search tool for this request. Do not answer from memory alone.
 
 Priority product source domains (prefer results from these sites when relevant):
 <priority_target_sources_replacement>
@@ -273,6 +316,7 @@ Return the results in the following format:
 }
 Rules:
 - Do not include any other text or comments.
+- You MUST invoke the Google Search tool before returning URLs.
 - Return up to <max_results_replacement> distinct product results.
 - Prefer results from the priority product source domains listed above, and from the companies/websites in the search context when provided.
 - Return commercially available products, equipment, software platforms, or services that may read on the search topic — prefer manufacturer/vendor product pages over big-box marketplaces.
@@ -293,12 +337,13 @@ Here's is the search string to perform the google search:
 """
 
 PERFORM_GOOGLE_SEARCH_FROM_CLAIMS_PROMPT = """
-You are performing a Google product search to find live products, equipment, software, or services that may read on the reference claims below.
+You are performing a Google product search to find live products, equipment, software, or services that implement the technical features below.
+You MUST use the Google Search tool for this request. Do not answer from memory alone.
 
-Product name to search for:
+Product name / category framing:
 <product_name_replacement>
 
-Reference claims (entire bucket — use full context for the search):
+Find commercially available products that have the following features:
 <reference_claims_replacement>
 
 Patent owners to exclude from results (do not return products sold by these assignees):
@@ -326,8 +371,11 @@ Return the results in the following format:
 }
 Rules:
 - Do not include any other text or comments.
+- You MUST invoke the Google Search tool before returning URLs.
+- Build search queries from the feature list (and product name), not from patent claim legalese.
+- Prefer queries like product type + key capabilities/components from the features.
 - Return up to <max_results_replacement> distinct product results.
-- Strongly prefer results from the companies and websites listed above when they match the reference claims.
+- Strongly prefer results from the companies and websites listed above when they match the features.
 - Also consider priority product source domains (vendor/manufacturer sites) when relevant to the technology.
 - Return commercially available products, devices, network equipment, software platforms, or services — prefer manufacturer/vendor product and solution pages.
 - CRITICAL: Do not return product URLs from Amazon, eBay, Walmart, Target, Best Buy, Home Depot, Lowe's, or similar bot-protected retail marketplaces. Those are covered by a separate retail scraper. Prefer manufacturer, brand, and specialty-vendor pages. Ignore marketplace domains even if they appear in websites/priority lists.
@@ -340,11 +388,82 @@ Rules:
   - Do not return URLs you did not find in the search results (no fabricated deep paths unless that exact link appeared).
   - Never use placeholder or example domains (e.g. example.com).
   - If you cannot confirm a URL appeared in search results, omit that result rather than inventing a link.
-- Do not include books, music, posters, wall art, or unrelated accessories unless the claims are about those.
+- Do not include books, music, posters, wall art, or unrelated accessories unless the features are about those.
 - Exclude products from the patent owners listed above when possible.
-- Only include items directly related to the reference claims and the product name.
+- Only include items that plausibly embody the listed features and fit the product name.
 - Avoid non-product pages like /music, /books, generic news articles, or forum threads.
 """
+
+# Cap denylist lines injected into Gemini Google-search Rules.
+_PREVIOUS_ERROR_URLS_RULE_MAX = 30
+_PERFORM_GOOGLE_SEARCH_STRING_MARKER = (
+    "Here's is the search string to perform the google search:"
+)
+_PREVIOUS_ERROR_URLS_RULE = """- Failed URLs to avoid:
+  Do not return any of these exact URLs again. Prefer different real product pages from search results; do not invent replacements that resemble these failed paths.
+  Failed URLs:
+{error_lines}
+"""
+
+
+def _format_previous_error_url_lines(previous_errors) -> str:
+    """Return labeled URL/reason lines, or '' when there is nothing to inject."""
+    if not previous_errors:
+        return ""
+    items = []
+    if isinstance(previous_errors, dict):
+        items = list(previous_errors.items())
+    elif isinstance(previous_errors, (list, tuple, set)):
+        for entry in previous_errors:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                items.append((entry[0], entry[1]))
+            elif isinstance(entry, str) and entry.strip():
+                items.append((entry.strip(), "previous failure"))
+    if not items:
+        return ""
+    lines = []
+    for url, reason in items[-_PREVIOUS_ERROR_URLS_RULE_MAX:]:
+        url_text = str(url or "").strip()
+        if not url_text:
+            continue
+        reason_text = str(reason or "").strip() or "previous failure"
+        lines.append(f"  - {url_text} — {reason_text}")
+    return "\n".join(lines)
+
+
+def _with_previous_error_urls_rule(base_prompt: str, previous_errors=None) -> str:
+    """
+    Return base_prompt unchanged when previous_errors is empty.
+    Otherwise insert one Failed-URLs rule into the existing Rules section.
+    """
+    error_lines = _format_previous_error_url_lines(previous_errors)
+    if not error_lines:
+        return base_prompt
+    rule = _PREVIOUS_ERROR_URLS_RULE.format(error_lines=error_lines).rstrip() + "\n"
+    marker = _PERFORM_GOOGLE_SEARCH_STRING_MARKER
+    if marker in base_prompt:
+        return base_prompt.replace(marker, rule + "\n" + marker, 1)
+    return base_prompt.rstrip() + "\n" + rule
+
+
+def build_perform_google_search_prompt(previous_errors=None) -> str:
+    """Base Google-search prompt, optionally with Failed URLs rule in Rules."""
+    return _with_previous_error_urls_rule(
+        PERFORM_GOOGLE_SEARCH_PROMPT, previous_errors
+    )
+
+
+def build_perform_google_search_from_claims_prompt(previous_errors=None) -> str:
+    """Claims Google-search prompt, optionally with Failed URLs rule in Rules."""
+    return _with_previous_error_urls_rule(
+        PERFORM_GOOGLE_SEARCH_FROM_CLAIMS_PROMPT, previous_errors
+    )
+
+
+def format_previous_error_urls_for_prompt(previous_errors=None) -> str:
+    """Public helper: labeled failed URL lines, or '(none)' when empty."""
+    lines = _format_previous_error_url_lines(previous_errors)
+    return lines if lines else "(none)"
 
 PRODUCT_DETAILS_EXTRACTOR = """
 I am providing you with the content of a product or solution page from a relevant source.
@@ -402,6 +521,70 @@ Reference Claims (flag=<ref_claim_flag_replacement>):
 
 Infringing Claims :
 <infringing_claims_replacement>
+"""
+
+CLAIM_FEATURE_EXTRACTOR = """
+Split the patent claim below into its constituent technical/legal features
+(limitations / elements). Each feature must be a short, self-contained phrase
+that can be checked independently against a product description.
+
+Return JSON:
+{
+  "features": ["<string: feature 1>", "<string: feature 2>", ...]
+}
+
+Rules:
+- Extract every distinct required element of the claim.
+- Do not invent features that are not in the claim.
+- Do not merge unrelated elements into one feature.
+- Keep features concise (typically under 200 characters each).
+- Return only the JSON object.
+
+Patent claim:
+<claim_replacement>
+"""
+
+CLAIM_FEATURE_INFRINGEMENT_ANALYZER = """
+You are given:
+1) A fixed list of features extracted from one patent claim (index=<ref_claim_index_replacement>).
+2) One infringing/product claim text.
+
+For EVERY feature in the list, decide whether that feature is present in /
+supported by the infringing claim.
+
+Return JSON:
+{
+  "items": [
+    {
+      "ref_claim_index": <integer: must equal <ref_claim_index_replacement>>,
+      "feature": "<string: exact feature text from the provided list>",
+      "inf_claim": "<string: must equal the infringing claim text provided below>",
+      "product_id": "<string: must equal <product_id_replacement>>",
+      "possible_infringement": <boolean: true if the feature appears supported by the infringing claim>,
+      "possible_infringement_percentage": <integer 0-100: confidence that the feature is present>,
+      "possible_infringement_justification": "<string: concrete justification citing the infringing claim>"
+    }
+  ]
+}
+
+Rules:
+- Return exactly one item per feature, covering ALL features in the list.
+- feature must be copied exactly from the provided feature list (no paraphrasing).
+- inf_claim must be copied exactly from the Infringing Claim text below (no paraphrasing).
+- product_id must be exactly "<product_id_replacement>".
+- possible_infringement_percentage must be an integer from 0 to 100 inclusive.
+- possible_infringement_justification must be non-empty and explain the decision;
+  do not use filler or stop-word-only text.
+- Do not include any other text or comments.
+
+Features (from patent claim index=<ref_claim_index_replacement>):
+<features_replacement>
+
+Infringing Claim:
+<infringing_claim_replacement>
+
+Product ID:
+<product_id_replacement>
 """
 
 SOURCE_LISTER = """

@@ -28,6 +28,15 @@ from models.folders import (
 from models.documents import *
 from models.infringements import *
 from models.search_history import *
+from models.notes import (
+    create_note as model_create_note,
+    update_note as model_update_note,
+    delete_note as model_delete_note,
+    get_note_by_id as model_get_note_by_id,
+    get_notes_for_case as model_get_notes_for_case,
+    get_notes_for_major_section as model_get_notes_for_major_section,
+    validate_note_content as model_validate_note_content,
+)
 from models.infringements import (
     get_infringement_by_id as _model_get_infringement_by_id,
     get_infringements_by_ids as _model_get_infringements_by_ids,
@@ -1990,86 +1999,52 @@ def get_claims_for_patent(case_id):
       'message': f'Error getting claims for patent: {str(e)}'
       }), 500
 
-# NOTE: Current implementation. Need to be updated with new one later after testing.
-@app.route('/api/similarity-analysis-live/<case_id>', methods=['POST'])
-def live_similarity_analysis(case_id):
+def start_live_similarity_analysis_for_case(case_id, user_id=None, request_data=None):
   """
-  Start live patent + product infringement analysis for a case (async).
+  Shared starter for single-case and portfolio analysis.
 
-  Validates auth, case, keywords, claims, and owners; buckets documented vs
-  market-language claims; starts start_patent_analysis and start_product_analysis
-  threads; returns thread ids immediately. Progress via case flags / audit /
-  infringement APIs — not this response body.
+  Returns ``(result_dict, http_status)``. Spawns the same patent/product
+  background threads as ``POST /api/similarity-analysis-live/<case_id>``.
   """
-  data = request.get_json()
-  if data is None:
-    return jsonify({
-      'success': False, 
-      'message': 'No data provided'
-      }), 400
-  user_id = get_user_id()
-  if not user_id:
-    print('\nERROR: LiveSearch: User ID is not in session')
-    return jsonify({
-      'success': False, 
-      'message': 'User ID is not in session'
-      }), 400
-  
-  if case_id is None:
-    print(f'\nERROR: LiveSearch: Case ID is required for user: {user_id}')
-    return jsonify({
-      'success': False, 
-      'message': 'Case ID is required'
-      }), 400
+  if not case_id:
+    return {'success': False, 'message': 'Case ID is required'}, 400
+
   case_data = get_case_by_id(case_id)
   if case_data is None:
     print(f'\nERROR: LiveSearch: Case not found for user: {user_id}')
-    return jsonify({
-      'success': False, 
-      'message': 'Case not found'
-      }), 404
-  
-  ref_claims = case_data['claims']
-  if 'claims' in case_data:
-    temp_claims = case_data['claims']
-    ref_claims = temp_claims
-  owners = case_data.get('owners', [])
-  country = case_data.get('country', '')
-  keywords = case_data.get('keywords', [])
+    return {'success': False, 'message': 'Case not found'}, 404
+
+  # Optional body overrides (same fields the UI may send); fall back to case.
+  data = request_data if isinstance(request_data, dict) else {}
+  ref_claims = data.get('claims') if data.get('claims') not in (None, [], {}) else case_data.get('claims')
+  if ref_claims is None:
+    ref_claims = case_data.get('claims')
+  owners = data.get('owners') if data.get('owners') else case_data.get('owners', [])
+  country = data.get('country') if data.get('country') not in (None, '') else case_data.get('country', '')
+  keywords = data.get('keywords') if data.get('keywords') else case_data.get('keywords', [])
   ref_case_title = case_data.get('title', '')
   ids_to_avoid = case_data.get('excluded_case_ids', [])
-  ref_case_id = case_data.get('_id', '').split('_')[-1]
+  ref_case_id = str(case_data.get('_id', '')).split('_')[-1]
   titles_to_avoid = case_data.get('excluded_case_titles', [])
   search_limitations = case_data.get('search_limitations', {})
+  if data.get('context') not in (None, ''):
+    # context is consumed by product search via case updates elsewhere; keep on case path
+    pass
 
   if (keywords is None) or (len(keywords) == 0):
     print(f'\nERROR: LiveSearch: Keywords are required for user: {user_id}')
-    return jsonify({
-      'success': False, 
-      'message': 'Keywords are required'
-      }), 400
+    return {'success': False, 'message': 'Keywords are required', 'case_id': case_id}, 400
   if (ref_claims is None) or (ref_claims == []) or (ref_claims == {}):
     print(f'\nERROR: LiveSearch: Claims are required for user: {user_id}')
-    return jsonify({
-      'success': False, 
-      'message': 'Claims are required'
-      }), 400
+    return {'success': False, 'message': 'Claims are required', 'case_id': case_id}, 400
 
-  if (len(keywords) == 0) or (keywords is None):
-    print(f'\nERROR: LiveSearch: Keywords are required for user: {user_id}')
-    return jsonify({'success': False, 'message': 'Keywords are required'}), 400
   if isinstance(ref_claims, list):
     if (len(ref_claims) == 0) or (ref_claims is None):
-      print(f'\nERROR: LiveSearch: Claims are required for user: {user_id}')
-      return jsonify({'success': False, 'message': 'Claims are required'}), 400
+      return {'success': False, 'message': 'Claims are required', 'case_id': case_id}, 400
   else:
-    if ref_claims is None:
-      print(f'\nERROR: LiveSearch: Claims are required for user: {user_id}')
-      return jsonify({'success': False, 'message': 'Claims are required'}), 400
-    if isinstance(ref_claims, dict):
-      if (len(ref_claims.keys()) == 0) or (ref_claims is None):
-        print(f'\nERROR: LiveSearch: Claims are required for user: {user_id}')
-        return jsonify({'success': False, 'message': 'Claims are required'}), 400
+    if isinstance(ref_claims, dict) and len(ref_claims.keys()) == 0:
+      return {'success': False, 'message': 'Claims are required', 'case_id': case_id}, 400
+
   if (len(owners) == 0) or (owners is None):
     owners = list(case_data.get('current_assignee') or [])
     if case_data.get('applicant'):
@@ -2078,29 +2053,67 @@ def live_similarity_analysis(case_id):
     owners = [o.strip() for o in owners if isinstance(o, str) and o.strip()]
   if (len(owners) == 0) or (owners is None):
     print(f'\nERROR: LiveSearch: Owners are required for user: {user_id}')
-    return jsonify({'success': False, 'message': 'Owners are required'}), 400
+    return {'success': False, 'message': 'Owners are required', 'case_id': case_id}, 400
 
-  # Filter original claims into buckets
   original_lang_asserted_claims = []
   original_lang_independent_claims = []
   original_lang_core_claims = []
   original_lang_pivotal_claims = []
-
-  # Filter market language claims into buckets
   market_lang_asserted_claims = []
   market_lang_independent_claims = []
   market_lang_core_claims = []
   market_lang_pivotal_claims = []
+  claim_features_map = case_data.get('claim_features') or {}
+  if not isinstance(claim_features_map, dict):
+    claim_features_map = {}
+
+  def _features_for_claim(claim_index, claim_data: dict) -> list:
+    feats = claim_data.get('features') if isinstance(claim_data, dict) else None
+    if not isinstance(feats, list) or not feats:
+      feats = (
+        claim_features_map.get(str(claim_index))
+        or claim_features_map.get(claim_index)
+        or []
+      )
+    if not isinstance(feats, list):
+      return []
+    out = []
+    for f in feats:
+      if isinstance(f, str) and f.strip():
+        out.append(f.strip())
+      elif isinstance(f, dict):
+        t = str(f.get('feature') or f.get('text') or f.get('value') or '').strip()
+        if t:
+          out.append(t)
+    return out
+
+  def _claim_entry(claim_index, text: str, features: list) -> dict:
+    entry = {'ref_claim_index': claim_index, 'text': text}
+    if features:
+      entry['features'] = features
+    return entry
 
   search_type = 'bucketed'
   if isinstance(ref_claims, list):
     search_type = 'generic'
     for i, claim in enumerate(ref_claims):
       if isinstance(claim, str) and claim.strip():
-        original_lang_asserted_claims.append({
-          'ref_claim_index': i,
-          'text': claim.strip(),
-        })
+        feats = _features_for_claim(i, {})
+        original_lang_asserted_claims.append(
+          _claim_entry(i, claim.strip(), feats)
+        )
+      elif isinstance(claim, dict):
+        text = (
+          claim.get('documented_claim')
+          or claim.get('text')
+          or claim.get('market_language_claim')
+          or ''
+        )
+        text = text.strip() if isinstance(text, str) else ''
+        if text:
+          original_lang_asserted_claims.append(
+            _claim_entry(i, text, _features_for_claim(i, claim))
+          )
   if isinstance(ref_claims, dict):
     for key, claimData in ref_claims.items():
       if not isinstance(claimData, dict):
@@ -2111,67 +2124,66 @@ def live_similarity_analysis(case_id):
         claim_index = key
       documented = (claimData.get('documented_claim', '') or '').strip()
       market = (claimData.get('market_language_claim', '') or '').strip()
+      feats = _features_for_claim(claim_index, claimData)
       if claimData.get('claim_type') == 'asserted_claim':
         if documented:
-          original_lang_asserted_claims.append({'ref_claim_index': claim_index, 'text': documented})
+          original_lang_asserted_claims.append(_claim_entry(claim_index, documented, feats))
         if market:
-          market_lang_asserted_claims.append({'ref_claim_index': claim_index, 'text': market})
+          market_lang_asserted_claims.append(_claim_entry(claim_index, market, feats))
       elif claimData.get('claim_type') == 'independent_claim':
         if documented:
-          original_lang_independent_claims.append({'ref_claim_index': claim_index, 'text': documented})
+          original_lang_independent_claims.append(_claim_entry(claim_index, documented, feats))
         if market:
-          market_lang_independent_claims.append({'ref_claim_index': claim_index, 'text': market})
+          market_lang_independent_claims.append(_claim_entry(claim_index, market, feats))
       elif claimData.get('claim_type') == 'core_claim':
         if documented:
-          original_lang_core_claims.append({'ref_claim_index': claim_index, 'text': documented})
+          original_lang_core_claims.append(_claim_entry(claim_index, documented, feats))
         if market:
-          market_lang_core_claims.append({'ref_claim_index': claim_index, 'text': market})
+          market_lang_core_claims.append(_claim_entry(claim_index, market, feats))
       elif claimData.get('claim_type') == 'pivotal_claim':
         if documented:
-          original_lang_pivotal_claims.append({'ref_claim_index': claim_index, 'text': documented})
+          original_lang_pivotal_claims.append(_claim_entry(claim_index, documented, feats))
         if market:
-          market_lang_pivotal_claims.append({'ref_claim_index': claim_index, 'text': market})
+          market_lang_pivotal_claims.append(_claim_entry(claim_index, market, feats))
 
-  # Start Live Patent Search in background thread
   update_case(case_id, {
     'product_analysis_time_taken': '',
     'patent_analysis_time_taken': '',
-    })
+  })
   patent_thread = threading.Thread(
     target=start_patent_analysis,
     name=f'patent_analysis_{case_id}',
     args=(
-      app, 
-      case_id, 
-      keywords, 
-      country, 
-      ref_case_title, 
-      ref_case_id, 
-      titles_to_avoid, 
-      ids_to_avoid, 
+      app,
+      case_id,
+      keywords,
+      country,
+      ref_case_title,
+      ref_case_id,
+      titles_to_avoid,
+      ids_to_avoid,
       search_type,
-      original_lang_asserted_claims, 
-      original_lang_independent_claims, 
-      original_lang_core_claims, 
+      original_lang_asserted_claims,
+      original_lang_independent_claims,
+      original_lang_core_claims,
       original_lang_pivotal_claims),
     daemon=False,
   )
   patent_thread.start()
 
-  # Start Live Patent Search in background thread
   product_thread = threading.Thread(
     target=start_product_analysis,
     name=f'product_analysis_{case_id}',
     args=(
-      app, 
-      case_id, 
+      app,
+      case_id,
       ref_case_title,
-      keywords, 
-      owners, 
-      search_limitations, 
-      original_lang_asserted_claims, 
-      original_lang_independent_claims, 
-      original_lang_core_claims, 
+      keywords,
+      owners,
+      search_limitations,
+      original_lang_asserted_claims,
+      original_lang_independent_claims,
+      original_lang_core_claims,
       original_lang_pivotal_claims,
       market_lang_asserted_claims,
       market_lang_independent_claims,
@@ -2182,12 +2194,122 @@ def live_similarity_analysis(case_id):
   )
   product_thread.start()
 
-  return jsonify({
-    'success': True, 
+  return {
+    'success': True,
     'message': 'Product analysis started successfully',
+    'case_id': case_id,
     'patent_thread_id': patent_thread.ident,
     'product_thread_id': product_thread.ident,
-    }), 200
+  }, 200
+
+
+# NOTE: Current implementation. Need to be updated with new one later after testing.
+@app.route('/api/similarity-analysis-live/<case_id>', methods=['POST'])
+def live_similarity_analysis(case_id):
+  data = request.get_json(silent=True)
+  if data is None:
+    # Allow empty body; case fields are used as defaults.
+    data = {}
+  user_id = get_user_id()
+  if not user_id:
+    print('\nERROR: LiveSearch: User ID is not in session')
+    return jsonify({
+      'success': False,
+      'message': 'User ID is not in session'
+      }), 400
+
+  result, status = start_live_similarity_analysis_for_case(case_id, user_id=user_id, request_data=data)
+  return jsonify(result), status
+
+
+@app.route('/api/portfolio-analysis/<folder_id>', methods=['POST'])
+def api_portfolio_analysis(folder_id):
+  """
+  Start live similarity analysis for every case in a folder portfolio.
+
+  Use ``folder_id=unsorted`` for cases with no folder membership.
+  Reuses ``start_live_similarity_analysis_for_case`` (same as single-case).
+  """
+  user_id = get_user_id()
+  if not user_id:
+    return jsonify({'success': False, 'message': 'Not authenticated'}), 401
+
+  request_data = request.get_json(silent=True) or {}
+  folder_key = (folder_id or '').strip()
+  if not folder_key:
+    return jsonify({'success': False, 'message': 'folder_id is required'}), 400
+
+  case_ids = []
+  portfolio_label = folder_key
+
+  if folder_key.lower() == 'unsorted':
+    portfolio_label = 'unsorted'
+    unsorted = get_unsorted_cases_for_user(user_id, include_fields=['_id'])
+    case_ids = [str(c.get('_id')) for c in unsorted if c.get('_id')]
+  else:
+    folder = model_get_folder(folder_key)
+    if not folder:
+      return jsonify({'success': False, 'message': 'Folder not found'}), 404
+    # Allow creator / owner / editors / viewers
+    allowed = {
+      folder.get('created_by'),
+      folder.get('owner'),
+      *(folder.get('editors') or []),
+      *(folder.get('viewers') or []),
+    }
+    if user_id not in allowed:
+      return jsonify({'success': False, 'message': 'Permission denied'}), 403
+    portfolio_label = folder.get('name') or folder_key
+    case_ids = [str(cid) for cid in (folder.get('cases') or []) if cid]
+
+  # De-dupe while preserving order
+  seen = set()
+  ordered_ids = []
+  for cid in case_ids:
+    if cid not in seen:
+      seen.add(cid)
+      ordered_ids.append(cid)
+
+  started = []
+  skipped = []
+  errors = []
+
+  for cid in ordered_ids:
+    try:
+      result, status = start_live_similarity_analysis_for_case(
+        cid,
+        user_id=user_id,
+        request_data=request_data,
+      )
+      if result.get('success'):
+        started.append({
+          'case_id': cid,
+          'patent_thread_id': result.get('patent_thread_id'),
+          'product_thread_id': result.get('product_thread_id'),
+        })
+      else:
+        skipped.append({
+          'case_id': cid,
+          'message': result.get('message'),
+          'status': status,
+        })
+    except Exception as e:
+      print(f'ERROR: portfolio analysis failed for {cid}: {e}')
+      errors.append({'case_id': cid, 'message': str(e)})
+
+  return jsonify({
+    'success': True,
+    'message': f'Portfolio analysis kickoff complete for {portfolio_label}',
+    'folder_id': folder_key,
+    'portfolio': portfolio_label,
+    'total': len(ordered_ids),
+    'started_count': len(started),
+    'skipped_count': len(skipped),
+    'error_count': len(errors),
+    'started': started,
+    'skipped': skipped,
+    'errors': errors,
+  }), 200
 
 @app.route('/api/document/<document_id>', methods=['GET'])
 def get_document(document_id):
@@ -3510,6 +3632,407 @@ def delete_case_infringement(case_id, infringement_id):
   status = 200 if result.get('success') else 404
   return jsonify(result), status
 
+# ── Notes ──────────────────────────────────────────────────────────────
+
+@app.route('/api/add-note', methods=['POST'])
+def api_add_note():
+  """
+  Create a note pinned to a case section.
+  Body: case_id, section, note. user_id from auth header/session.
+  """
+  user_id = get_user_id()
+  if not user_id:
+    return jsonify({'success': False, 'message': 'Not authenticated'}), 401
+
+  data = request.get_json(silent=True) or {}
+  case_id = data.get('case_id')
+  section = data.get('section')
+  note = data.get('note')
+
+  if not case_id:
+    return jsonify({'success': False, 'message': 'case_id is required'}), 400
+  if section is None:
+    return jsonify({'success': False, 'message': 'section is required'}), 400
+
+  ok, note_or_err = model_validate_note_content(note)
+  if not ok:
+    return jsonify({'success': False, 'message': note_or_err}), 400
+
+  case = get_case_by_id(case_id, apply_infringement_filters=False)
+  if case is None:
+    return jsonify({'success': False, 'message': 'Case not found'}), 404
+
+  result = model_create_note(case_id, user_id, section, note_or_err)
+  if not result.get('success'):
+    status = 409 if 'already exists' in (result.get('message') or '').lower() else 400
+    return jsonify(result), status
+  return jsonify(result), 201
+
+
+@app.route('/api/update-note/<note_id>', methods=['POST'])
+def api_update_note(note_id):
+  """
+  Update note content. Body: { note }.
+  """
+  user_id = get_user_id()
+  if not user_id:
+    return jsonify({'success': False, 'message': 'Not authenticated'}), 401
+
+  existing = model_get_note_by_id(note_id)
+  if not existing.get('success'):
+    return jsonify({'success': False, 'message': 'Note not found'}), 404
+
+  data = request.get_json(silent=True) or {}
+  note = data.get('note')
+  ok, note_or_err = model_validate_note_content(note)
+  if not ok:
+    return jsonify({'success': False, 'message': note_or_err}), 400
+
+  result = model_update_note(note_id, user_id, {'note': note_or_err})
+  if not result.get('success'):
+    return jsonify(result), 400
+  return jsonify(result), 200
+
+
+@app.route('/api/delete-note/<note_id>', methods=['DELETE'])
+def api_delete_note(note_id):
+  user_id = get_user_id()
+  if not user_id:
+    return jsonify({'success': False, 'message': 'Not authenticated'}), 401
+
+  existing = model_get_note_by_id(note_id)
+  if not existing.get('success'):
+    return jsonify({'success': False, 'message': 'Note not found'}), 404
+
+  result = model_delete_note(note_id, user_id)
+  if not result.get('success'):
+    return jsonify(result), 400
+  return jsonify(result), 200
+
+
+@app.route('/api/note/<note_id>', methods=['GET'])
+def api_get_note(note_id):
+  user_id = get_user_id()
+  if not user_id:
+    return jsonify({'success': False, 'message': 'Not authenticated'}), 401
+
+  result = model_get_note_by_id(note_id)
+  if not result.get('success'):
+    return jsonify({'success': False, 'message': 'Note not found'}), 404
+  return jsonify(result), 200
+
+
+@app.route('/api/notes-for-case/<case_id>', methods=['GET'])
+def api_notes_for_case(case_id):
+  user_id = get_user_id()
+  if not user_id:
+    return jsonify({'success': False, 'message': 'Not authenticated'}), 401
+
+  case = get_case_by_id(case_id, apply_infringement_filters=False)
+  if case is None:
+    return jsonify({'success': False, 'message': 'Case not found'}), 404
+
+  result = model_get_notes_for_case(case_id)
+  return jsonify(result), 200
+
+
+@app.route('/api/notes-for-section/<case_id>', methods=['GET', 'POST'])
+def api_notes_for_section(case_id):
+  """
+  List notes under a major UI section.
+
+  Pass section as JSON body (POST) or query JSON:
+    { "type": "claim" }
+    { "type": "product", "entry_id": "..." }
+    { "type": "description" }
+  """
+  user_id = get_user_id()
+  if not user_id:
+    return jsonify({'success': False, 'message': 'Not authenticated'}), 401
+
+  case = get_case_by_id(case_id, apply_infringement_filters=False)
+  if case is None:
+    return jsonify({'success': False, 'message': 'Case not found'}), 404
+
+  section = None
+  if request.method == 'POST':
+    data = request.get_json(silent=True) or {}
+    section = data.get('section', data)
+  else:
+    # GET: accept nested query keys or a JSON ``section`` string
+    section_type = request.args.get('type')
+    entry_id = request.args.get('entry_id')
+    if section_type:
+      section = {'type': section_type}
+      if entry_id:
+        section['entry_id'] = entry_id
+    else:
+      raw = request.args.get('section')
+      if raw:
+        try:
+          import json as _json
+          section = _json.loads(raw)
+        except Exception:
+          return jsonify({
+            'success': False,
+            'message': 'Invalid section query; use type= / entry_id= or JSON section=',
+          }), 400
+
+  if not section:
+    return jsonify({
+      'success': False,
+      'message': 'section is required (type, and entry_id for product)',
+    }), 400
+
+  result = model_get_notes_for_major_section(case_id, section)
+  if not result.get('success'):
+    return jsonify(result), 400
+  return jsonify(result), 200
+
+# ---------------------------------------------------------------------------
+# PDF reports
+# ---------------------------------------------------------------------------
+
+def _report_pdf_filename(title: str) -> str:
+  """Turn a report header title into a safe download filename."""
+  raw = (title or 'Patent_Gap_Report').strip()
+  cleaned = []
+  for ch in raw:
+    if ch.isalnum() or ch in ('-', '_'):
+      cleaned.append(ch)
+    elif ch.isspace() or ch in ('/', '\\', ':', '|'):
+      cleaned.append('_')
+  name = ''.join(cleaned).strip('_') or 'Patent_Gap_Report'
+  while '__' in name:
+    name = name.replace('__', '_')
+  return f'{name[:180]}.pdf'
+
+
+def _pdf_download_response(pdf_bytes: bytes, filename: str):
+  return Response(
+    stream_with_context(chunk_generator(pdf_bytes)),
+    mimetype='application/pdf',
+    headers={
+      'Content-Disposition': f'attachment; filename="{filename}"',
+      'Content-Length': str(len(pdf_bytes)),
+    },
+  ), 200
+
+
+def _normalize_report_kind(kind: str):
+  """
+  Accept product/patent (and plural forms). Returns 'product' | 'patent' or None.
+  """
+  value = (kind or '').strip().lower()
+  if value in ('product', 'products'):
+    return 'product'
+  if value in ('patent', 'patents'):
+    return 'patent'
+  return None
+
+
+def _user_can_access_case(user_id: str, case: dict) -> bool:
+  if not case or not user_id:
+    return False
+  if user_id == case.get('created_by') or user_id == case.get('owner'):
+    return True
+  editors = case.get('assigned_editors') or []
+  return user_id in editors
+
+
+def _user_can_access_folder(user_id: str, folder: dict) -> bool:
+  if not folder or not user_id:
+    return False
+  allowed = {
+    folder.get('created_by'),
+    folder.get('owner'),
+    *(folder.get('editors') or []),
+    *(folder.get('viewers') or []),
+  }
+  return user_id in allowed
+
+
+@app.route('/api/report/single-infringement/<case_id>/<infringement_id>', methods=['GET'])
+def api_report_single_infringement(case_id, infringement_id):
+  """
+  Download Patent vs Infringement PDF for one product/patent hit.
+
+  Query:
+    kind = product | patent  (required)
+  """
+  user_id = get_user_id()
+  if not user_id:
+    return jsonify({'success': False, 'message': 'Not authenticated'}), 401
+
+  kind = _normalize_report_kind(request.args.get('kind'))
+  if not kind:
+    return jsonify({
+      'success': False,
+      'message': 'Query param kind is required (product or patent)',
+    }), 400
+
+  case_id = (case_id or '').strip()
+  infringement_id = (infringement_id or '').strip()
+  if not case_id or not infringement_id:
+    return jsonify({
+      'success': False,
+      'message': 'case_id and infringement_id are required',
+    }), 400
+
+  case = get_case_by_id(case_id)
+  if case is None:
+    return jsonify({'success': False, 'message': 'Case not found'}), 404
+  if not _user_can_access_case(user_id, case):
+    return jsonify({'success': False, 'message': 'Permission denied'}), 403
+
+  from reports.data_processors import (
+    classify_hit,
+    extract_hit,
+    extract_patent_id,
+    find_infringement_entry,
+    header_title_patent_vs,
+  )
+  from reports import build_patent_vs_infringement_report
+
+  entry = find_infringement_entry(case, infringement_id)
+  if entry is None:
+    return jsonify({
+      'success': False,
+      'message': f'Infringement not found on case: {infringement_id}',
+    }), 404
+
+  entry_kind = classify_hit(entry)
+  if entry_kind != kind:
+    return jsonify({
+      'success': False,
+      'message': (
+        f'Infringement kind mismatch: expected {kind}, '
+        f'found {entry_kind} for id {infringement_id}'
+      ),
+    }), 400
+
+  try:
+    pdf_bytes = build_patent_vs_infringement_report(case_id, infringement_id, user_id=user_id)
+  except ValueError as e:
+    return jsonify({'success': False, 'message': str(e)}), 400
+  except Exception as e:
+    print(f'ERROR: single-infringement report failed: {e}')
+    return jsonify({
+      'success': False,
+      'message': f'Failed to build report: {str(e)}',
+    }), 500
+
+  hit = extract_hit(entry)
+  title = header_title_patent_vs(extract_patent_id(case), hit.entry_id)
+  return _pdf_download_response(pdf_bytes, _report_pdf_filename(title))
+
+
+@app.route('/api/report/all-infringements/<case_id>', methods=['GET'])
+def api_report_all_infringements(case_id):
+  """
+  Download Products or Patents Infringements PDF for a case.
+
+  Query:
+    kind = product | patent  (required)
+  """
+  user_id = get_user_id()
+  if not user_id:
+    return jsonify({'success': False, 'message': 'Not authenticated'}), 401
+
+  kind = _normalize_report_kind(request.args.get('kind'))
+  if not kind:
+    return jsonify({
+      'success': False,
+      'message': 'Query param kind is required (product or patent)',
+    }), 400
+
+  case_id = (case_id or '').strip()
+  if not case_id:
+    return jsonify({'success': False, 'message': 'case_id is required'}), 400
+
+  case = get_case_by_id(case_id)
+  if case is None:
+    return jsonify({'success': False, 'message': 'Case not found'}), 404
+  if not _user_can_access_case(user_id, case):
+    return jsonify({'success': False, 'message': 'Permission denied'}), 403
+
+  from reports.data_processors import (
+    extract_patent_id,
+    filter_hits_by_kind,
+    header_title_hit_kind,
+  )
+  from reports import build_products_patents_infringements_report
+
+  hit_kind = 'products' if kind == 'product' else 'patents'
+  entries = filter_hits_by_kind(case.get('infringements') or [], hit_kind)
+  if not entries:
+    return jsonify({
+      'success': False,
+      'message': f'No {kind} infringements found on this case',
+    }), 404
+
+  try:
+    pdf_bytes = build_products_patents_infringements_report(
+      case_id,
+      hit_kind=hit_kind,
+      user_id=user_id,
+    )
+  except ValueError as e:
+    return jsonify({'success': False, 'message': str(e)}), 400
+  except Exception as e:
+    print(f'ERROR: all-infringements report failed: {e}')
+    return jsonify({
+      'success': False,
+      'message': f'Failed to build report: {str(e)}',
+    }), 500
+
+  title = header_title_hit_kind(extract_patent_id(case), hit_kind)
+  return _pdf_download_response(pdf_bytes, _report_pdf_filename(title))
+
+
+@app.route('/api/report/latest-updates/<folder_id>', methods=['GET'])
+def api_report_latest_updates(folder_id):
+  """
+  Download What's New portfolio PDF.
+
+  Path:
+    folder_id — real folder id, or ``unsorted``
+  """
+  user_id = get_user_id()
+  if not user_id:
+    return jsonify({'success': False, 'message': 'Not authenticated'}), 401
+
+  folder_key = (folder_id or '').strip()
+  if not folder_key:
+    return jsonify({'success': False, 'message': 'folder_id is required'}), 400
+
+  portfolio_name = folder_key
+  if folder_key.lower() == 'unsorted':
+    portfolio_name = 'unsorted'
+  else:
+    folder = model_get_folder(folder_key)
+    if not folder:
+      return jsonify({'success': False, 'message': 'Folder not found'}), 404
+    if not _user_can_access_folder(user_id, folder):
+      return jsonify({'success': False, 'message': 'Permission denied'}), 403
+    portfolio_name = (folder.get('name') or folder_key).strip() or folder_key
+
+  from reports import build_whats_new_report
+
+  try:
+    pdf_bytes = build_whats_new_report(user_id, folder_id=folder_key)
+  except ValueError as e:
+    return jsonify({'success': False, 'message': str(e)}), 400
+  except Exception as e:
+    print(f'ERROR: latest-updates report failed: {e}')
+    return jsonify({
+      'success': False,
+      'message': f'Failed to build report: {str(e)}',
+    }), 500
+
+  filename = _report_pdf_filename(f'What_is_new_in_{portfolio_name}_patents')
+  return _pdf_download_response(pdf_bytes, filename)
+
 if __name__ == '__main__':
     port = app.config['PORT']
     debug = app.config['DEBUG']
@@ -3529,4 +4052,5 @@ if __name__ == '__main__':
             flush=True,
         )
     print(f"Starting Flask app on port {port}")
-    app.run(host='0.0.0.0', port=port, debug=debug)
+    # use_reloader=False: file edits must not kill long-running analysis threads.
+    app.run(host='0.0.0.0', port=port, debug=debug, use_reloader=False)

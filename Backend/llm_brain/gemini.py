@@ -1,6 +1,11 @@
 import copy
 import json
+import re
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
 from google import genai
 from google.genai import types
 from env_controller import getEnvKey
@@ -14,6 +19,47 @@ from models.live_search_results import *
 _SCHEMA_STRIP_KEYS = {"examples", "default", "$defs"}
 MAX_ATTEMPTS = 5
 DEFAULT_LLM_DELAY = 3       # Delay between processing 2 consecutive LLM calls (in seconds)
+# Hang guard: successful Gemini generate_content calls are expected well under this.
+GEMINI_CALL_TIMEOUT_S = 15 * 60
+GEMINI_HANG_MAX_RETRIES = 3
+
+
+class GeminiCallTimeoutError(TimeoutError):
+    """Raised when generate_content exceeds GEMINI_CALL_TIMEOUT_S after hang retries."""
+
+
+def _generate_content_with_hang_guard(client, **kwargs):
+    """
+    Run client.models.generate_content with a wall-clock timeout.
+
+    On timeout, retry up to GEMINI_HANG_MAX_RETRIES, then raise
+    GeminiCallTimeoutError. Uses shutdown(wait=False) so a hung worker
+    thread is abandoned instead of blocking the caller forever.
+    """
+    last_err: Exception | None = None
+    for attempt in range(1, GEMINI_HANG_MAX_RETRIES + 1):
+        executor = ThreadPoolExecutor(max_workers=1)
+        try:
+            future = executor.submit(client.models.generate_content, **kwargs)
+            try:
+                return future.result(timeout=GEMINI_CALL_TIMEOUT_S)
+            except FuturesTimeoutError as e:
+                last_err = e
+                print(
+                    f"LOG: Gemini call timed out after "
+                    f"{GEMINI_CALL_TIMEOUT_S // 60}m; "
+                    f"retry {attempt}/{GEMINI_HANG_MAX_RETRIES}",
+                    flush=True,
+                )
+                if attempt >= GEMINI_HANG_MAX_RETRIES:
+                    break
+                time.sleep(DEFAULT_LLM_DELAY)
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+    raise GeminiCallTimeoutError(
+        f"Gemini generate_content hung after {GEMINI_HANG_MAX_RETRIES} "
+        f"attempt(s) of {GEMINI_CALL_TIMEOUT_S}s"
+    ) from last_err
 
 def _strip_unsupported_schema_keys(obj):
     if isinstance(obj, dict):
@@ -61,6 +107,244 @@ def _rename_schema_keys_for_api(schema: dict) -> dict:
     schema.pop("required", None)
     return schema
 
+
+_GOOGLE_REDIRECT_HOST_MARKERS = (
+    "vertexaisearch.cloud.google.com",
+    "grounding-api-redirect",
+)
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>\]\)]+", re.IGNORECASE)
+
+
+def _google_search_tool() -> types.Tool:
+    return types.Tool(google_search=types.GoogleSearch())
+
+
+def _normalize_url_for_grounding(url: str) -> str:
+    text = (url or "").strip()
+    if not text:
+        return ""
+    parsed = urlparse(text)
+    scheme = (parsed.scheme or "https").lower()
+    netloc = (parsed.netloc or "").lower()
+    path = (parsed.path or "").rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _host_from_url(url: str) -> str:
+    host = (urlparse(url or "").netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def _is_google_grounding_redirect(url: str) -> bool:
+    lowered = (url or "").lower()
+    return any(marker in lowered for marker in _GOOGLE_REDIRECT_HOST_MARKERS)
+
+
+def _host_from_grounding_title(title: str) -> str:
+    """Grounding chunk titles are often bare hostnames like 'permobil.com'."""
+    text = (title or "").strip().lower()
+    if not text:
+        return ""
+    if "://" in text:
+        return _host_from_url(text)
+    # Strip path if present (e.g. permobil.com/products).
+    text = text.split("/")[0].strip()
+    if text.startswith("www."):
+        text = text[4:]
+    if "." in text and " " not in text:
+        return text
+    return ""
+
+
+def _resolve_grounding_redirect(url: str, timeout_s: float = 8.0) -> str:
+    """Follow Google grounding redirect URIs to the cited page when possible."""
+    if not url or not _is_google_grounding_redirect(url):
+        return url
+    try:
+        req = Request(
+            url,
+            method="GET",
+            headers={"User-Agent": "Mozilla/5.0 PatentGapGrounding/1.0"},
+        )
+        with urlopen(req, timeout=timeout_s) as resp:
+            final = getattr(resp, "geturl", lambda: url)()
+            return (final or url).strip() or url
+    except Exception as e:
+        print(
+            f"LOG: Could not resolve grounding redirect {url!r}: {e}",
+            flush=True,
+        )
+        return url
+
+
+def _extract_grounding_web_hits(response) -> list[dict]:
+    """
+    Pull unique web hits from grounding_metadata.
+
+    Returns dicts: url, title, website_name, description, host.
+    Google redirect URIs are resolved to final URLs when possible.
+    """
+    hits: list[dict] = []
+    seen: set[str] = set()
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        if not candidates:
+            return hits
+        meta = getattr(candidates[0], "grounding_metadata", None)
+        if not meta:
+            return hits
+        queries = getattr(meta, "web_search_queries", None) or []
+        if queries:
+            print(
+                f"LOG: Gemini grounded web_search_queries={list(queries)}",
+                flush=True,
+            )
+        chunks = getattr(meta, "grounding_chunks", None) or []
+        for chunk in chunks:
+            web = getattr(chunk, "web", None)
+            if not web:
+                continue
+            raw_uri = (getattr(web, "uri", None) or "").strip()
+            title = (getattr(web, "title", None) or "").strip()
+            if not raw_uri and not title:
+                continue
+            resolved = _resolve_grounding_redirect(raw_uri) if raw_uri else ""
+            url = resolved or raw_uri
+            host = _host_from_url(url)
+            if not host or _is_google_grounding_redirect(url):
+                host = _host_from_grounding_title(title) or host
+            if not url and host:
+                url = f"https://{host}"
+            if not url:
+                continue
+            key = _normalize_url_for_grounding(url)
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append(
+                {
+                    "url": url,
+                    "title": title or host or url,
+                    "website_name": host or _host_from_url(url) or title or url,
+                    "description": title or url,
+                    "host": host or _host_from_url(url),
+                }
+            )
+    except Exception as e:
+        print(f"LOG: Failed to extract grounding metadata: {e}", flush=True)
+    return hits
+
+
+def _strip_markdown_json_fence(text: str) -> str:
+    cleaned = (text or "").strip()
+    if not cleaned.startswith("```"):
+        return cleaned
+    lines = cleaned.splitlines()
+    if lines:
+        lines = lines[1:]
+    if lines and lines[-1].strip().startswith("```"):
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def _parse_search_results_json(text: str) -> GoogleSearchResultsList | None:
+    cleaned = _strip_markdown_json_fence(text)
+    if not cleaned:
+        return None
+    try:
+        return GoogleSearchResultsList.model_validate_json(cleaned)
+    except Exception:
+        pass
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        return GoogleSearchResultsList.model_validate_json(cleaned[start : end + 1])
+    except Exception:
+        return None
+
+
+def _grounded_host_set(grounded_hits: list[dict]) -> set[str]:
+    hosts: set[str] = set()
+    for hit in grounded_hits:
+        host = (hit.get("host") or _host_from_url(hit.get("url", ""))).lower()
+        if host and not any(m in host for m in _GOOGLE_REDIRECT_HOST_MARKERS):
+            hosts.add(host)
+        title_host = _host_from_grounding_title(hit.get("title", ""))
+        if title_host:
+            hosts.add(title_host)
+    return hosts
+
+
+def _url_is_grounded(url: str, grounded_hits: list[dict], allowed_hosts: set[str]) -> bool:
+    norm = _normalize_url_for_grounding(url)
+    if not norm:
+        return False
+    for hit in grounded_hits:
+        if _normalize_url_for_grounding(hit.get("url", "")) == norm:
+            return True
+    host = _host_from_url(url)
+    return bool(host and host in allowed_hosts)
+
+
+def _filter_results_to_grounded(
+    results: list[GoogleSearchResults],
+    grounded_hits: list[dict],
+) -> list[GoogleSearchResults]:
+    allowed_hosts = _grounded_host_set(grounded_hits)
+    kept: list[GoogleSearchResults] = []
+    skipped = 0
+    for result in results or []:
+        if _url_is_grounded(result.url, grounded_hits, allowed_hosts):
+            kept.append(result)
+        else:
+            skipped += 1
+    if skipped:
+        print(
+            f"LOG: Dropped {skipped} ungrounded Gemini URL(s); kept={len(kept)}",
+            flush=True,
+        )
+    return kept
+
+
+def _results_from_grounding_hits(
+    grounded_hits: list[dict],
+    max_results: int,
+) -> list[GoogleSearchResults]:
+    out: list[GoogleSearchResults] = []
+    for hit in grounded_hits:
+        url = (hit.get("url") or "").strip()
+        if not url or _is_google_grounding_redirect(url):
+            continue
+        out.append(
+            GoogleSearchResults(
+                title=(hit.get("title") or url)[:500],
+                url=url,
+                website_name=(hit.get("website_name") or _host_from_url(url) or url)[:200],
+                description=(hit.get("description") or hit.get("title") or url)[:1000],
+            )
+        )
+        if len(out) >= max_results:
+            break
+    return out
+
+
+def _urls_from_response_text(text: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _URL_IN_TEXT_RE.findall(text or ""):
+        url = match.rstrip(".,;)")
+        key = _normalize_url_for_grounding(url)
+        if not key or key in seen or _is_google_grounding_redirect(url):
+            continue
+        seen.add(key)
+        found.append(url)
+    return found
+
+
 class Gemini:
     instance: 'Gemini' = None
     apiKey:str
@@ -68,6 +352,79 @@ class Gemini:
     def __init__(self):
         self.apiKey = getEnvKey('gemini')
         self._client = genai.Client(api_key=self.apiKey)
+
+    def _generate_content(self, **kwargs):
+        """All generate_content calls go through the hang-timeout guard."""
+        return _generate_content_with_hang_guard(self._client, **kwargs)
+
+    def _grounded_google_search_results(
+        self,
+        final_prompt: str,
+        model_name: str,
+        max_results: int,
+    ) -> list[GoogleSearchResults]:
+        """
+        Run Google Search grounding (tool), then return only grounded URLs.
+
+        Structured JSON schema is intentionally NOT combined with the search tool
+        on gemini-2.5 (API rejects controlled generation + google_search). We:
+          1) call with tools=[google_search]
+          2) require grounding_metadata hits
+          3) prefer prompt-JSON results filtered to grounded hosts/URLs
+          4) else build results from resolved grounding chunks
+        """
+        response = self._generate_content(
+            model=model_name,
+            contents=final_prompt,
+            config=types.GenerateContentConfig(
+                tools=[_google_search_tool()],
+            ),
+        )
+        grounded_hits = _extract_grounding_web_hits(response)
+        print(
+            f"LOG: Gemini grounding returned {len(grounded_hits)} unique URL(s)",
+            flush=True,
+        )
+        if not grounded_hits:
+            raise ValueError(
+                "Google Search tool returned no grounding_metadata URLs; "
+                "refusing ungrounded guessed results"
+            )
+
+        response_text = getattr(response, "text", None) or ""
+        parsed = _parse_search_results_json(response_text)
+        if parsed and parsed.results:
+            filtered = _filter_results_to_grounded(parsed.results, grounded_hits)
+            if filtered:
+                return filtered[:max_results]
+
+        from_chunks = _results_from_grounding_hits(grounded_hits, max_results)
+        if from_chunks:
+            return from_chunks
+
+        # Last resort: URLs appearing in model text that match grounded hosts.
+        allowed_hosts = _grounded_host_set(grounded_hits)
+        text_results: list[GoogleSearchResults] = []
+        for url in _urls_from_response_text(response_text):
+            if not _url_is_grounded(url, grounded_hits, allowed_hosts):
+                continue
+            host = _host_from_url(url)
+            text_results.append(
+                GoogleSearchResults(
+                    title=host or url,
+                    url=url,
+                    website_name=host or url,
+                    description=url,
+                )
+            )
+            if len(text_results) >= max_results:
+                break
+        if text_results:
+            return text_results
+
+        raise ValueError(
+            "Grounding metadata present but no usable product URLs after filtering"
+        )
 
     def extract_patent_metadata(
         self, 
@@ -91,7 +448,7 @@ class Gemini:
                 final_prompt += "\n\nYour previous response failed validation with the error message: " + error_message + "\n"
                 final_prompt += "Do not repeat the same mistake and try again."
 
-            response = self._client.models.generate_content(
+            response = self._generate_content(
                 model=model_name,
                 contents=final_prompt,
                 config={
@@ -168,7 +525,7 @@ class Gemini:
             final_prompt += "Do not repeat the same mistake and try again."
 
         schema = _strip_unsupported_schema_keys(_schema_without_defs(IsolatedClaims.model_json_schema()))
-        response = self._client.models.generate_content(
+        response = self._generate_content(
             model=model_name,
             contents=final_prompt,
             config={
@@ -211,7 +568,7 @@ class Gemini:
         schema = _strip_unsupported_schema_keys(
             _schema_without_defs(DocumentedClaims.model_json_schema())
         )
-        response = self._client.models.generate_content(
+        response = self._generate_content(
             model=model_name,
             contents=final_prompt,
             config={
@@ -252,7 +609,7 @@ class Gemini:
             final_prompt += "Do not repeat the same mistake and try again."
 
         schema = _strip_unsupported_schema_keys(_schema_without_defs(InfringementAnalysis.model_json_schema()))
-        response = self._client.models.generate_content(
+        response = self._generate_content(
             model=model_name,
             contents=final_prompt,
             config={
@@ -307,7 +664,7 @@ class Gemini:
             "<priority_target_sources_replacement>",
             "\n".join(priority_lines) if priority_lines else "(none specified)",
         )
-        response = self._client.models.generate_content(
+        response = self._generate_content(
             model=model_name,
             contents=final_prompt,
         )
@@ -320,7 +677,8 @@ class Gemini:
         priority_target_sources: list | None = None,
         model_name:str = 'gemini-2.5-flash',
         count:int = 0,
-        error_message:str = ""
+        error_message:str = "",
+        previous_errors=None,
         ):
         if count >= MAX_ATTEMPTS:
             raise Exception(f"Google_Search_Error: Failed to perform Google search after {MAX_ATTEMPTS} attempts.\n\t{error_message}")
@@ -333,7 +691,8 @@ class Gemini:
                     priority_lines.append(f"- {title}: {url}".strip())
             elif isinstance(entry, str) and entry.strip():
                 priority_lines.append(f"- {entry.strip()}")
-        final_prompt = PERFORM_GOOGLE_SEARCH_PROMPT.replace("<search_string_replacement>", search_string)
+        final_prompt = build_perform_google_search_prompt(previous_errors)
+        final_prompt = final_prompt.replace("<search_string_replacement>", search_string)
         final_prompt = final_prompt.replace("<max_results_replacement>", str(max_results))
         final_prompt = final_prompt.replace(
             "<priority_target_sources_replacement>",
@@ -343,19 +702,24 @@ class Gemini:
             final_prompt += "\n\nYour previous response failed validation with the error message: " + error_message + "\n"
             final_prompt += "Do not repeat the same mistake and try again."
 
-        response = self._client.models.generate_content(
-            model=model_name,
-            contents=final_prompt,
-            config={
-                "response_mime_type": "application/json",
-                "response_json_schema": GoogleSearchResultsList.model_json_schema(),
-            },
-        )
-        wrapper = GoogleSearchResultsList.model_validate_json(response.text)
-        validated, error_message = wrapper.validate_google_search_results_list()
-        if not validated:
+        try:
+            results = self._grounded_google_search_results(
+                final_prompt=final_prompt,
+                model_name=model_name,
+                max_results=max_results,
+            )
+            wrapper = GoogleSearchResultsList(results=results)
+            validated, error_message = wrapper.validate_google_search_results_list()
+            if not validated:
+                raise ValueError(error_message)
+            return wrapper.results
+        except Exception as e:
+            error_message = str(e)
             if count >= MAX_ATTEMPTS:
-                raise Exception(f"Google_Search_Error: Failed to perform Google search after {MAX_ATTEMPTS} attempts.\n\t{error_message}")
+                raise Exception(
+                    f"Google_Search_Error: Failed to perform Google search after "
+                    f"{MAX_ATTEMPTS} attempts.\n\t{error_message}"
+                )
             time.sleep(DEFAULT_LLM_DELAY)
             return self.perform_google_search(
                 search_string=search_string,
@@ -363,9 +727,9 @@ class Gemini:
                 priority_target_sources=priority_target_sources,
                 model_name=model_name,
                 count=count + 1,
-                error_message=error_message
+                error_message=error_message,
+                previous_errors=previous_errors,
             )
-        return wrapper.results
 
     def perform_google_search_from_claims(
         self,
@@ -377,18 +741,31 @@ class Gemini:
         model_name: str = 'gemini-2.5-flash',
         count: int = 0,
         error_message: str = "",
-        previous_errors: dict = {}
+        previous_errors=None,
     ):
+        """
+        Grounded product URL search.
+
+        ``reference_claims`` should be claim *feature* bullets when available
+        (callers extract features via extract_product_search_features).
+        """
         if count >= MAX_ATTEMPTS:
             raise Exception(
                 f"Google_Search_Error: Failed to perform Google search after {MAX_ATTEMPTS} attempts.\n\t{error_message}"
             )
         limitations = search_limitations or {}
-        claims_text = "\n".join(
-            claim.strip()
-            for claim in (reference_claims or [])
-            if isinstance(claim, str) and claim.strip()
-        )
+        # Prefer bulleted feature lines for grounded product search.
+        feature_lines = []
+        for claim in reference_claims or []:
+            if not isinstance(claim, str):
+                continue
+            text = claim.strip()
+            if not text:
+                continue
+            if not text.startswith("-"):
+                text = f"- {text}"
+            feature_lines.append(text)
+        claims_text = "\n".join(feature_lines)
         if not claims_text:
             return []
 
@@ -409,7 +786,8 @@ class Gemini:
                 f"- {url}" for url in websites if isinstance(url, str) and url.strip()
             ]
 
-        final_prompt = PERFORM_GOOGLE_SEARCH_FROM_CLAIMS_PROMPT.replace(
+        final_prompt = build_perform_google_search_from_claims_prompt(previous_errors)
+        final_prompt = final_prompt.replace(
             "<reference_claims_replacement>", claims_text
         )
         final_prompt = final_prompt.replace(
@@ -432,11 +810,6 @@ class Gemini:
             "\n".join(priority_lines) if priority_lines else "(none specified)",
         )
         final_prompt = final_prompt.replace("<max_results_replacement>", str(max_results))
-        if (previous_errors is not None) and (previous_errors != {}):
-            final_prompt += "\n\nSpecial Rules:"
-            final_prompt += "\n\tYour previous response failed validation with the following error messages for resultant URLs:"
-            final_prompt += f"\n\t{str(previous_errors)}\n"
-            final_prompt += "Do not repeat the same mistake and try again."
         if error_message != "":
             final_prompt += (
                 "\n\nYour previous response failed validation with the error message: "
@@ -445,20 +818,23 @@ class Gemini:
             )
             final_prompt += "Do not repeat the same mistake and try again."
 
-        response = self._client.models.generate_content(
-            model=model_name,
-            contents=final_prompt,
-            config={
-                "response_mime_type": "application/json",
-                "response_json_schema": GoogleSearchResultsList.model_json_schema(),
-            },
-        )
-        wrapper = GoogleSearchResultsList.model_validate_json(response.text)
-        validated, error_message = wrapper.validate_google_search_results_list()
-        if not validated:
+        try:
+            results = self._grounded_google_search_results(
+                final_prompt=final_prompt,
+                model_name=model_name,
+                max_results=max_results,
+            )
+            wrapper = GoogleSearchResultsList(results=results)
+            validated, error_message = wrapper.validate_google_search_results_list()
+            if not validated:
+                raise ValueError(error_message)
+            return wrapper.results
+        except Exception as e:
+            error_message = str(e)
             if count >= MAX_ATTEMPTS:
                 raise Exception(
-                    f"Google_Search_Error: Failed to perform Google search after {MAX_ATTEMPTS} attempts.\n\t{error_message}"
+                    f"Google_Search_Error: Failed to perform Google search after "
+                    f"{MAX_ATTEMPTS} attempts.\n\t{error_message}"
                 )
             time.sleep(DEFAULT_LLM_DELAY)
             return self.perform_google_search_from_claims(
@@ -470,8 +846,8 @@ class Gemini:
                 model_name=model_name,
                 count=count + 1,
                 error_message=error_message,
+                previous_errors=previous_errors,
             )
-        return wrapper.results
 
     def isolate_product_target_sources(
         self,
@@ -512,7 +888,7 @@ class Gemini:
                 + "\nDo not repeat the same mistake and try again."
             )
 
-        response = self._client.models.generate_content(
+        response = self._generate_content(
             model=model_name,
             contents=final_prompt,
             config={
@@ -610,7 +986,7 @@ class Gemini:
                 + "\nDo not repeat the same mistake and try again."
             )
 
-        response = self._client.models.generate_content(
+        response = self._generate_content(
             model=model_name,
             contents=final_prompt,
             config={
@@ -633,6 +1009,108 @@ class Gemini:
             )
         return wrapper
 
+    def regenerate_product_search_strategy(
+        self,
+        product_name: str,
+        reference_claims: list[str],
+        search_limitations: dict | None = None,
+        previous_errors=None,
+        success_urls: list[str] | None = None,
+        model_name: str = 'gemini-2.5-flash',
+        count: int = 0,
+        error_message: str = "",
+    ) -> ProductRetailSearchParam:
+        """
+        Rebuild one retail search strategy for the next discovery outer round.
+
+        Uses failed URL/reason feedback (and any successes) so the next outer
+        round searches with a different title/keywords/sites angle.
+        """
+        if count >= MAX_ATTEMPTS:
+            raise Exception(
+                f"Regenerate_Product_Search_Strategy_Error: Failed after "
+                f"{MAX_ATTEMPTS} attempts.\n\t{error_message}"
+            )
+
+        search_limitations = search_limitations or {}
+        claims_text = "\n".join(
+            claim.strip()
+            for claim in (reference_claims or [])
+            if isinstance(claim, str) and claim.strip()
+        ) or "(none)"
+        companies = search_limitations.get("companies") or []
+        if not isinstance(companies, list):
+            companies = [companies] if companies else []
+        companies_text = "\n".join(
+            str(company).strip() for company in companies if str(company).strip()
+        ) or "(none)"
+        websites = search_limitations.get("urls") or []
+        if not isinstance(websites, list):
+            websites = [websites] if websites else []
+        websites_text = "\n".join(
+            str(url).strip() for url in websites if str(url).strip()
+        ) or "(none)"
+        success_lines = "\n".join(
+            f"- {url.strip()}"
+            for url in (success_urls or [])
+            if isinstance(url, str) and url.strip()
+        ) or "(none)"
+
+        final_prompt = REGENERATE_PRODUCT_SEARCH_STRATEGY.replace(
+            "<product_name_replacement>",
+            (product_name or "").strip() or "(untitled)",
+        )
+        final_prompt = final_prompt.replace(
+            "<reference_claims_replacement>", claims_text
+        )
+        final_prompt = final_prompt.replace(
+            "<companies_replacement>", companies_text
+        )
+        final_prompt = final_prompt.replace(
+            "<websites_replacement>", websites_text
+        )
+        final_prompt = final_prompt.replace(
+            "<success_urls_replacement>", success_lines
+        )
+        final_prompt = final_prompt.replace(
+            "<failed_urls_replacement>",
+            format_previous_error_urls_for_prompt(previous_errors),
+        )
+        final_prompt = final_prompt.replace(
+            "<response_structure_replacement>",
+            ProductRetailSearchParam.get_description(),
+        )
+        if error_message:
+            final_prompt += (
+                "\n\nYour previous response failed validation with the error message: "
+                + error_message
+                + "\nDo not repeat the same mistake and try again."
+            )
+
+        response = self._generate_content(
+            model=model_name,
+            contents=final_prompt,
+            config={
+                "response_mime_type": "application/json",
+                "response_json_schema": ProductRetailSearchParam.model_json_schema(),
+            },
+        )
+        param = ProductRetailSearchParam.model_validate_json(response.text)
+        validated, validation_error = param.validate_product_retail_search_param()
+        if not validated:
+            time.sleep(DEFAULT_LLM_DELAY)
+            return self.regenerate_product_search_strategy(
+                product_name=product_name,
+                reference_claims=reference_claims,
+                search_limitations=search_limitations,
+                previous_errors=previous_errors,
+                success_urls=success_urls,
+                model_name=model_name,
+                count=count + 1,
+                error_message=validation_error,
+            )
+        return param
+
     def get_product_details(
         self, 
         product_content: str, 
@@ -647,7 +1125,7 @@ class Gemini:
             final_prompt += "\n\nYour previous response failed validation with the error message: " + error_message + "\n"
             final_prompt += "Do not repeat the same mistake and try again."
 
-        response = self._client.models.generate_content(
+        response = self._generate_content(
             model=model_name,
             contents=final_prompt,
             config={
@@ -683,7 +1161,7 @@ class Gemini:
             final_prompt += "\n\nYour previous response failed validation with the error message: " + error_message + "\n"
             final_prompt += "Do not repeat the same mistake and try again."
 
-        response = self._client.models.generate_content(
+        response = self._generate_content(
             model=model_name,
             contents=final_prompt,
             config={
@@ -738,7 +1216,7 @@ class Gemini:
             final_prompt += "\n\nYour previous response failed validation with the error message: " + error_message + "\n"
             final_prompt += "Do not repeat the same mistake and try again."
 
-        response = self._client.models.generate_content(
+        response = self._generate_content(
             model=model_name,
             contents=final_prompt,
             config={
@@ -778,3 +1256,130 @@ class Gemini:
                 error_message=error_message
             )
         return wrapper.items
+
+    def extract_claim_features(
+        self,
+        claim_text: str,
+        model_name: str = "gemini-2.5-flash",
+        count: int = 0,
+        error_message: str = "",
+    ) -> list[str]:
+        """Split one patent claim into constituent features (AI-only)."""
+        if count >= MAX_ATTEMPTS:
+            raise Exception(
+                "Claim_FeatureExtraction_Error: Failed to extract claim features "
+                f"after {MAX_ATTEMPTS} attempts.\n\t{error_message}"
+            )
+        text = (claim_text or "").strip()
+        if not text:
+            raise Exception("Claim_FeatureExtraction_Error: claim text is empty")
+
+        final_prompt = CLAIM_FEATURE_EXTRACTOR.replace("<claim_replacement>", text)
+        if error_message:
+            final_prompt += (
+                "\n\nYour previous response failed validation with the error message: "
+                + error_message
+                + "\nDo not repeat the same mistake and try again."
+            )
+
+        response = self._generate_content(
+            model=model_name,
+            contents=final_prompt,
+            config={
+                "response_mime_type": "application/json",
+                "response_json_schema": ClaimFeatureList.model_json_schema(),
+            },
+        )
+        wrapper = ClaimFeatureList.model_validate_json(response.text)
+        validated, error_message = wrapper.validate_claim_feature_list()
+        if not validated:
+            time.sleep(DEFAULT_LLM_DELAY)
+            return self.extract_claim_features(
+                claim_text=text,
+                model_name=model_name,
+                count=count + 1,
+                error_message=error_message,
+            )
+        return list(wrapper.features)
+
+    def analyze_claim_features_vs_infringing_claim(
+        self,
+        *,
+        ref_claim_index: int,
+        features: list[str],
+        infringing_claim: str,
+        product_id: str,
+        model_name: str = "gemini-2.5-flash",
+        count: int = 0,
+        error_message: str = "",
+        features_subset: list[str] | None = None,
+    ) -> list:
+        """
+        Evaluate features from patent claim i against one infringing claim j.
+
+        When ``features_subset`` is set (batch retry), only those features are
+        sent to the model; otherwise all ``features`` are evaluated.
+        """
+        if count >= MAX_ATTEMPTS:
+            raise Exception(
+                "Claim_FeatureInfringement_Error: Failed to analyze features "
+                f"after {MAX_ATTEMPTS} attempts.\n\t{error_message}"
+            )
+        feature_list = [
+            f.strip()
+            for f in (features_subset if features_subset is not None else features or [])
+            if isinstance(f, str) and f.strip()
+        ]
+        inf_text = (infringing_claim or "").strip()
+        pid = str(product_id or "").strip()
+        if not feature_list:
+            raise Exception("Claim_FeatureInfringement_Error: features list is empty")
+        if not inf_text:
+            raise Exception("Claim_FeatureInfringement_Error: infringing claim is empty")
+        if not pid:
+            raise Exception("Claim_FeatureInfringement_Error: product_id is empty")
+
+        try:
+            idx = int(ref_claim_index)
+        except (TypeError, ValueError):
+            raise Exception(
+                "Claim_FeatureInfringement_Error: ref_claim_index must be an integer"
+            )
+
+        features_block = "\n".join(f"- {f}" for f in feature_list)
+        final_prompt = CLAIM_FEATURE_INFRINGEMENT_ANALYZER.replace(
+            "<ref_claim_index_replacement>", str(idx)
+        )
+        final_prompt = final_prompt.replace("<features_replacement>", features_block)
+        final_prompt = final_prompt.replace("<infringing_claim_replacement>", inf_text)
+        final_prompt = final_prompt.replace("<product_id_replacement>", pid)
+        if error_message:
+            final_prompt += (
+                "\n\nYour previous response failed validation with the error message: "
+                + error_message
+                + "\nDo not repeat the same mistake and try again."
+            )
+
+        response = self._generate_content(
+            model=model_name,
+            contents=final_prompt,
+            config={
+                "response_mime_type": "application/json",
+                "response_json_schema": FeatureInfringementRowList.model_json_schema(),
+            },
+        )
+        wrapper = FeatureInfringementRowList.model_validate_json(response.text)
+        validated, error_message = wrapper.validate_feature_infringement_row_list()
+        if not validated:
+            time.sleep(DEFAULT_LLM_DELAY)
+            return self.analyze_claim_features_vs_infringing_claim(
+                ref_claim_index=idx,
+                features=features,
+                infringing_claim=inf_text,
+                product_id=pid,
+                model_name=model_name,
+                count=count + 1,
+                error_message=error_message,
+                features_subset=feature_list,
+            )
+        return list(wrapper.items)
