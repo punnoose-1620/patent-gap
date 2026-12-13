@@ -449,14 +449,14 @@ class Gemini:
                 final_prompt += "Do not repeat the same mistake and try again."
 
             response = self._generate_content(
-                model=model_name,
-                contents=final_prompt,
-                config={
-                    "response_mime_type": "application/json",
-                    "response_json_schema": schema,
-                },
-            )
-            if "429 RESOURCE_EXHAUSTED" in response.text:
+            model=model_name,
+            contents=final_prompt,
+            config={
+                "response_mime_type": "application/json",
+                "response_json_schema": schema,
+            },
+        )
+        if "429 RESOURCE_EXHAUSTED" in response.text:
                 if count_429 < MAX_ATTEMPTS:
                     count_429 += 1
                     time.sleep(DEFAULT_LLM_DELAY * (count_429 + 1))
@@ -465,30 +465,30 @@ class Gemini:
                 else:
                     break
             
-            data = json.loads(response.text)
-            data["_id"] = data.pop("id", data.get("_id", ""))
-            data["status"] = data.pop("case_status", data.get("status", ""))
-            # Fill missing required fields so validation does not fail when LLM omits them
-            _defaults = {
-                "title": "",
-                "description": "",
-                "currentStatusCode": 0,
-                "currentStatusDate": "",
-                "filingDate": "",
-                "documents": [],
-                "document_urls": [],
-                "keywords": [],
-                "claims": [],
-                "attorneys": [],
-                "inventors": [],
-                "applicant": "",
-                "current_assignee": [],
-                "other_ids": [],
+        data = json.loads(response.text)
+        data["_id"] = data.pop("id", data.get("_id", ""))
+        data["status"] = data.pop("case_status", data.get("status", ""))
+        # Fill missing required fields so validation does not fail when LLM omits them
+        _defaults = {
+            "title": "",
+            "description": "",
+            "currentStatusCode": 0,
+            "currentStatusDate": "",
+            "filingDate": "",
+            "documents": [],
+            "document_urls": [],
+            "keywords": [],
+            "claims": [],
+            "attorneys": [],
+            "inventors": [],
+            "applicant": "",
+            "current_assignee": [],
+            "other_ids": [],
                 "source": default_source,
-            }
-            for key, default in _defaults.items():
-                if key not in data or data[key] is None:
-                    data[key] = default
+        }
+        for key, default in _defaults.items():
+            if key not in data or data[key] is None:
+                data[key] = default
             class_data = LiveSearchResults.model_validate(data)
             merged, merge_error_message = finalData.merge_with_existing(class_data)
             print(f"LOG: Extracting patent metadata try {count}... Merged with existing data: {merged}\n\tMessage:{merge_error_message}")
@@ -672,7 +672,7 @@ class Gemini:
     
     def perform_google_search(
         self, 
-        search_string: str,
+        search_string: str, 
         max_results: int = 30,
         priority_target_sources: list | None = None,
         model_name:str = 'gemini-2.5-flash',
@@ -1184,7 +1184,7 @@ class Gemini:
         return wrapper
 
     def analyze_product_infringements(
-            self,
+        self, 
             reference_claims: list[str],
             infringing_claims: list[str],
             ref_claim_indices: list[int] | None = None,

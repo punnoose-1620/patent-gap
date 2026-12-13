@@ -625,56 +625,6 @@ def delete_case(case_id):
         'message': 'Case not found'
     }
 
-def get_case_related_to_user(user_id, page=1, paginated=False):
-    """
-    Get cases related to a specific user (assigned to, accepted by, created by)
-    
-    Args:
-        user_id (str): User's unique identifier
-    
-    Returns:
-        list: List of user's cases
-    """
-    if not paginated:
-        user_cases = []
-        for case in getAllData(connect_to_database(), getCaseDatabaseName()):
-            keys = case.keys()
-            if ('assigned_to' in keys):
-                if (case['assigned_to'] == user_id):
-                    case = find_document_metadata(case)
-                    user_cases.append(apply_infringement_filters_to_case(case))
-                    continue
-            if ('accepted_by' in keys):
-                if (case['accepted_by'] == user_id):
-                    case = find_document_metadata(case)
-                    user_cases.append(apply_infringement_filters_to_case(case))
-                    continue
-            if ('created_by' in keys):
-                if (case['created_by'] == user_id):
-                    case = find_document_metadata(case)
-                    user_cases.append(apply_infringement_filters_to_case(case))
-                    continue
-        return user_cases
-
-    paged = paginateDataByQuery(
-        connect_to_database(),
-        getCaseDatabaseName(),
-        query={
-            '$or': [
-                {'assigned_to': user_id},
-                {'accepted_by': user_id},
-                {'created_by': user_id}
-            ]
-        },
-        page=page
-    )
-    user_cases = paged.get('items', [])
-    for i, case in enumerate(user_cases):
-        case = find_document_metadata(case)
-        user_cases[i] = apply_infringement_filters_to_case(case)
-    paged['items'] = user_cases
-    return paged
-
 def _user_cases_query(user_id):
     return {
         '$or': [
@@ -683,6 +633,64 @@ def _user_cases_query(user_id):
             {'created_by': user_id},
         ]
     }
+
+
+def _unsorted_folders_clause():
+    return {
+        '$or': [
+            {'folders': {'$exists': False}},
+            {'folders': None},
+            {'folders': {'$size': 0}},
+        ]
+    }
+
+
+def _cases_query_for_user(user_id, folder_id=None):
+    """
+    Ownership query, optionally scoped to a folder.
+
+    folder_id:
+      - None / ""  → all user cases
+      - "unsorted" → no folder membership
+      - "<uuid>"   → case.folders contains that folder id
+    """
+    base = _user_cases_query(user_id)
+    key = (folder_id or '').strip()
+    if not key:
+        return base
+    if key.lower() == 'unsorted':
+        return {'$and': [base, _unsorted_folders_clause()]}
+    return {'$and': [base, {'folders': key}]}
+
+
+def get_case_related_to_user(user_id, page=1, paginated=False, folder_id=None):
+    """
+    Get cases related to a specific user (assigned to, accepted by, created by).
+
+    Optional ``folder_id`` scopes results to one folder, or ``unsorted`` for
+    cases with no folder membership.
+    """
+    query = _cases_query_for_user(user_id, folder_id=folder_id)
+
+    if not paginated:
+        user_cases = []
+        for case in getDataByQuery(connect_to_database(), getCaseDatabaseName(), query):
+            case = find_document_metadata(case)
+            user_cases.append(apply_infringement_filters_to_case(case))
+        return user_cases
+
+    paged = paginateDataByQuery(
+        connect_to_database(),
+        getCaseDatabaseName(),
+        query=query,
+        page=page
+    )
+    user_cases = paged.get('items', [])
+    for i, case in enumerate(user_cases):
+        case = find_document_metadata(case)
+        user_cases[i] = apply_infringement_filters_to_case(case)
+    paged['items'] = user_cases
+    return paged
 
 def get_cases_by_query(query, include_fields=None, exclude_fields=None):
     """
@@ -703,18 +711,7 @@ def get_unsorted_cases_for_user(user_id, include_fields=None):
     """
     if not user_id:
         return []
-    query = {
-        '$and': [
-            _user_cases_query(user_id),
-            {
-                '$or': [
-                    {'folders': {'$exists': False}},
-                    {'folders': None},
-                    {'folders': {'$size': 0}},
-                ]
-            },
-        ]
-    }
+    query = _cases_query_for_user(user_id, folder_id='unsorted')
     fields = include_fields if include_fields is not None else ['_id']
     return get_cases_by_query(query, include_fields=fields)
 

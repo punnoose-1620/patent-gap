@@ -551,13 +551,17 @@ def my_cases():
       return jsonify({'success': False, 'message': 'Not authenticated'}), 401
     print(f'LOG: {user_id} Get My Cases')
     page = request.args.get('page', 1, type=int)
+    folder_id = (request.args.get('folder_id') or '').strip() or None
     try:
-        print('User ID: ', user_id)
-        results = get_case_related_to_user(user_id, page=page, paginated=True)
+        print('User ID: ', user_id, 'folder_id:', folder_id)
+        results = get_case_related_to_user(
+            user_id, page=page, paginated=True, folder_id=folder_id
+        )
         return jsonify({
             'success': True,
             'items': results.get('items', []),
-            'pagination': results.get('pagination', {})
+            'pagination': results.get('pagination', {}),
+            'folder_id': folder_id,
         })
     except Exception as e:
         print('Error fetching cases: ', str(e))
