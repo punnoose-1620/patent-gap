@@ -667,16 +667,24 @@ def get_case_related_to_user(user_id, page=1, paginated=False, folder_id=None):
     """
     Get cases related to a specific user (assigned to, accepted by, created by).
 
+    Non-paginated path uses a Mongo filter (not a full-collection load).
     Optional ``folder_id`` scopes results to one folder, or ``unsorted`` for
     cases with no folder membership.
+
+    Returns:
+        list: List of user's cases when ``paginated=False``;
+        dict page payload when ``paginated=True``.
     """
     query = _cases_query_for_user(user_id, folder_id=folder_id)
-
     if not paginated:
-        user_cases = []
-        for case in getDataByQuery(connect_to_database(), getCaseDatabaseName(), query):
+        user_cases = getDataByQuery(
+            connect_to_database(),
+            getCaseDatabaseName(),
+            query,
+        )
+        for i, case in enumerate(user_cases):
             case = find_document_metadata(case)
-            user_cases.append(apply_infringement_filters_to_case(case))
+            user_cases[i] = apply_infringement_filters_to_case(case)
         return user_cases
 
     paged = paginateDataByQuery(
@@ -692,6 +700,7 @@ def get_case_related_to_user(user_id, page=1, paginated=False, folder_id=None):
     paged['items'] = user_cases
     return paged
 
+
 def get_cases_by_query(query, include_fields=None, exclude_fields=None):
     """
     Lean Mongo find for cases. Prefer this over getAllData for filtered loads.
@@ -704,6 +713,7 @@ def get_cases_by_query(query, include_fields=None, exclude_fields=None):
         exclude_fields=exclude_fields,
     )
 
+
 def get_unsorted_cases_for_user(user_id, include_fields=None):
     """
     Cases related to ``user_id`` with no folder membership
@@ -714,6 +724,30 @@ def get_unsorted_cases_for_user(user_id, include_fields=None):
     query = _cases_query_for_user(user_id, folder_id='unsorted')
     fields = include_fields if include_fields is not None else ['_id']
     return get_cases_by_query(query, include_fields=fields)
+
+
+def get_cases_for_user_stats(user_id):
+    """
+    Lean user-case fetch for ``/api/stats``.
+
+    Loads only fields needed for status/risk counting via a user-scoped query.
+    Skips document-metadata hydration.
+    """
+    include_fields = (
+        'infringement_analysis_status',
+        'infringement_analysis_flag',
+        'status',
+        'current_status',
+        'infringements',
+        'similar_claims',
+    )
+    cases = getDataByQuery(
+        connect_to_database(),
+        getCaseDatabaseName(),
+        _user_cases_query(user_id),
+        include_fields=include_fields,
+    )
+    return [apply_infringement_filters_to_case(case) for case in cases]
 
 def get_documents_from_case(case_id):
     """
@@ -1034,23 +1068,6 @@ def get_infringement_chart(case_id=None, case_data=None, persist=True):
             f"LOG: Serving infringement chart from stored scores "
             f"(skip rebuild) case_id={case_id or caseData.get('_id')}"
         )
-        # Still build feature matrix once if missing (sibling AI step; independent of scores).
-        existing_fm = caseData.get('feature_matrix')
-        if not isinstance(existing_fm, list) or len(existing_fm) == 0:
-            try:
-                from feature_matrix import build_and_attach_feature_matrix
-                if build_and_attach_feature_matrix(caseData) and persist and case_id:
-                    update_case(case_id, {
-                        'feature_matrix': caseData.get('feature_matrix') or [],
-                        'claim_features': caseData.get('claim_features') or {},
-                        **(
-                            {'claims': caseData['claims']}
-                            if isinstance(caseData.get('claims'), dict)
-                            else {}
-                        ),
-                    })
-            except Exception as fm_err:
-                print(f'LOG: feature matrix build failed (stored-score path): {fm_err}')
         return _build_chart_from_stored_scores(infringements)
 
     chart_data = []
