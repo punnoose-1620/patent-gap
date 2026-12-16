@@ -4037,6 +4037,26 @@ def api_report_latest_updates(folder_id):
   filename = _report_pdf_filename(f'What_is_new_in_{portfolio_name}_patents')
   return _pdf_download_response(pdf_bytes, filename)
 
+from reachout_api import bp as reachout_blueprint, audit_worker_request, start_proposal_runner
+
+app.register_blueprint(reachout_blueprint)
+app.register_blueprint(reachout_blueprint, url_prefix="/api", name="reachout_api")
+app.after_request(audit_worker_request)
+
+
+def start_reachout_services():
+    """Start reachout from the application server's startup entry point."""
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    if os.getenv("REACHOUT_ENABLED", "").lower() not in ("1", "true", "yes"):
+        return
+    from reachout_worker import start_worker
+
+    start_worker(app)
+    start_proposal_runner(app)
+
+
 if __name__ == '__main__':
     port = app.config['PORT']
     debug = app.config['DEBUG']
@@ -4055,6 +4075,7 @@ if __name__ == '__main__':
             f"({type(exc).__name__}: {exc})",
             flush=True,
         )
+    start_reachout_services()
     print(f"Starting Flask app on port {port}")
     # use_reloader=False: file edits must not kill long-running analysis threads.
     app.run(host='0.0.0.0', port=port, debug=debug, use_reloader=False)

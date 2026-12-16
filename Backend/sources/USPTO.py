@@ -117,11 +117,11 @@ class USPTOPatentAPI:
         
         try:
             if method.upper() == "GET":
-                response = self.session.get(url, params=params)
+                response = self.session.get(url, params=params, timeout=(5, 30))
             elif method.upper() == "POST":
-                response = self.session.post(url, json=json_data, params=params)
+                response = self.session.post(url, json=json_data, params=params, timeout=(5, 30))
             else:
-                response = self.session.request(method, url, json=json_data, params=params)
+                response = self.session.request(method, url, json=json_data, params=params, timeout=(5, 30))
             
             response.raise_for_status()
             

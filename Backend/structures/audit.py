@@ -26,6 +26,7 @@ AUDIT_KINDS = frozenset(
         # First-fetch / MCP search_limitations AI seeding
         "limitations_classify",
         "limitations_seed",
+        "reachout_action",
     }
 )
 
@@ -40,6 +41,10 @@ def validate_audit_entry(
     case_id: str,
     kind: str,
 ) -> tuple[bool, str]:
+    # Discovery precedes account creation and case import. The reachout helper
+    # records its opportunity/run context separately from these optional IDs.
+    if kind == "reachout_action":
+        return True, ""
     if not isinstance(user_id, str) or not user_id.strip():
         return False, "user_id is required"
     if not isinstance(case_id, str) or not case_id.strip():
@@ -59,6 +64,8 @@ def add_audit_entry(
     status: str = "",
     request_id: str = "",
     source: str = "",
+    opportunity_id: str = "",
+    run_id: str = "",
 ) -> str | bool:
     """
     Insert one immutable audit row. Returns new _id, or False on validation/write failure.
@@ -72,8 +79,8 @@ def add_audit_entry(
 
         entry: dict[str, Any] = {
             "_id": str(uuid.uuid4()),
-            "user_id": user_id.strip(),
-            "case_id": case_id.strip(),
+            "user_id": (user_id or "").strip(),
+            "case_id": (case_id or "").strip(),
             "kind": kind,
             "text": text or "",
             "payload": payload if isinstance(payload, dict) else {},
@@ -82,6 +89,10 @@ def add_audit_entry(
             "source": source or "",
             "created_at": _now_iso(),
         }
+        if opportunity_id:
+            entry["opportunity_id"] = opportunity_id
+        if run_id:
+            entry["run_id"] = run_id
         added_id = addDataById(connect_to_database(), getAuditDatabaseName(), entry)
         if not added_id or "DocumentCreationError" in str(added_id):
             print(f"LOG: audit insert failed: {added_id}")
@@ -90,6 +101,25 @@ def add_audit_entry(
     except Exception as e:
         print(f"LOG: add_audit_entry failed ({type(e).__name__}: {e})")
         return False
+
+
+def add_reachout_audit(
+    action, *, opportunity_id=None, run_id=None, user_id=None, case_id=None,
+    outcome="completed", source="worker", request_id=None, details=None,
+):
+    """Write one reachout event. Callers supply safe metadata, not request bodies."""
+    return add_audit_entry(
+        user_id=user_id or "",
+        case_id=case_id or "",
+        kind="reachout_action",
+        text=action,
+        payload=details,
+        status=outcome,
+        request_id=request_id or "",
+        source=source,
+        opportunity_id=opportunity_id or "",
+        run_id=run_id or "",
+    )
 
 
 def get_audit_by_user_id(

@@ -534,6 +534,12 @@ def _build_mcp():
         )
         return result
 
+    # Reachout discovery intentionally precedes a user/case. Its standalone
+    # functions audit reads and failures as well as mutations.
+    from reachout_tools import TOOLS as reachout_tools
+
+    for tool in reachout_tools:
+        mcp.tool()(tool)
     return mcp
 
 
