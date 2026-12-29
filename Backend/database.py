@@ -195,7 +195,7 @@ def getDataByKeyValue(db, collectionName, key, value, exclude_fields=None):
         exclude_fields=exclude_fields,
     )
 
-def getDataByQuery(db, collectionName, query, exclude_fields=None, include_fields=None):
+def getDataByQuery(db, collectionName, query, exclude_fields=None, include_fields=None, *, raise_on_error=False):
     """
     Fetch documents matching an arbitrary Mongo ``query``.
 
@@ -203,6 +203,7 @@ def getDataByQuery(db, collectionName, query, exclude_fields=None, include_field
         exclude_fields: Optional field names to omit (``{field: 0}``).
         include_fields: Optional field names to keep (``{field: 1}``).
             If both are set, inclusion wins.
+        raise_on_error: Propagate query errors instead of returning an empty list.
     """
     try:
         collection = db[collectionName]
@@ -217,6 +218,8 @@ def getDataByQuery(db, collectionName, query, exclude_fields=None, include_field
                 doc['_id'] = str(doc['_id'])
         return documents
     except Exception as e:
+        if raise_on_error:
+            raise
         print(f"Error fetching data by query from {collectionName}: {e}")
         return []
 

@@ -13,6 +13,7 @@ from database import (
     deleteDataById,
     getDataById,
     getDataByKeyValue,
+    getDataByQuery,
     updateDataById,
 )
 from env_controller import getNotesDatabaseName
@@ -364,6 +365,17 @@ def get_notes_for_case(case_id):
         'message': 'Notes fetched successfully',
         'notes': notes or [],
     }
+
+
+def get_notes_for_cases(case_ids):
+    """Fetch notes for a batch of already-authorized cases."""
+    collection_name = getNotesDatabaseName()
+    if not case_ids or not collection_name:
+        return []
+    return getDataByQuery(
+        connect_to_database(), collection_name, {'case_id': {'$in': case_ids}},
+        include_fields=['case_id', 'section_key', 'note'], raise_on_error=True,
+    )
 
 
 def normalize_major_section(section):

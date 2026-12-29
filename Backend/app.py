@@ -1,5 +1,6 @@
 import os
 import io
+from hmac import compare_digest as compare_report_token
 import requests
 import threading
 import pandas as pd
@@ -3929,6 +3930,46 @@ def api_report_all_infringements(case_id):
 
   title = header_title_hit_kind(extract_patent_id(case), hit_kind)
   return _pdf_download_response(pdf_bytes, _report_pdf_filename(title))
+
+
+@app.route('/api/report/patent-reports', methods=['POST'])
+def api_report_patent_reports():
+  """Download an admin-only PDF for cases across accounts."""
+  expected = os.environ.get('ADMIN_REPORT_TOKEN', '').strip()
+  scheme, _, supplied = request.headers.get('Authorization', '').partition(' ')
+  if not expected or scheme.lower() != 'bearer' or not compare_report_token(
+    supplied.encode('utf-8'), expected.encode('utf-8'),
+  ):
+    return jsonify({'success': False, 'message': 'Admin report authorization required'}), 401, {
+      'WWW-Authenticate': 'Bearer',
+    }
+
+  payload = request.get_json(silent=True)
+  if not isinstance(payload, dict):
+    return jsonify({'success': False, 'message': 'Expected a JSON object'}), 400
+  selectors = {}
+  for field in ('case_ids', 'patent_ids'):
+    values = payload.get(field, [])
+    if not isinstance(values, list) or any(
+      not isinstance(value, str) or not value.strip() for value in values
+    ):
+      return jsonify({'success': False, 'message': f'{field} must be an array of nonblank strings'}), 400
+    selectors[field] = [value.strip() for value in values]
+  if not any(selectors.values()):
+    return jsonify({'success': False, 'message': 'Supply at least one case ID or patent ID'}), 400
+
+  from reports import PatentReportsNotFound, build_patent_reports
+
+  try:
+    pdf, title = build_patent_reports(**selectors)
+  except PatentReportsNotFound as exc:
+    return jsonify({'success': False, 'message': str(exc)}), 404
+  except Exception:
+    app.logger.exception('Admin patent report generation failed')
+    return jsonify({'success': False, 'message': 'Failed to build patent report'}), 500
+  response, status = _pdf_download_response(pdf, _report_pdf_filename(title))
+  response.headers['Cache-Control'] = 'no-store'
+  return response, status
 
 
 @app.route('/api/report/latest-updates/<folder_id>', methods=['GET'])

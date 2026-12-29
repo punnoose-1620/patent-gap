@@ -578,6 +578,26 @@ Extracts and normalizes key data from raw USPTO API results.
 - **Parameters**: `result` (dict) - Raw USPTO API result
 - **Returns**: Normalized case dictionary with `_id`, `title`, `status`, `attorneys`, `inventors`, etc.
 
+### Admin batch patent report
+
+Set `ADMIN_REPORT_TOKEN` to a long random secret in the backend environment.
+The endpoint is disabled when the token is unset. Use `Authorization: Bearer
+<token>`; an ordinary user session does not grant access.
+
+`POST /api/report/patent-reports` accepts a JSON body such as
+`{"case_ids":["uspto_account_US11382888B2"],"patent_ids":["EP3877555B1"]}`.
+Either array can be omitted. Case IDs are exact, and patent IDs match the
+patent-number suffix of imported case IDs. The report skips unknown IDs (404 if
+none match), includes cases with no findings, and downloads as
+`N_patent_reports.pdf`, where `N` is the number of cases included. Cases from
+different accounts remain separate and adjacent under one patent index entry.
+Within an account, a duplicate with the latest update wins, falling back to
+creation time when no update timestamp is available. If both timestamps are
+missing or tied, the case ID provides a stable tie-break.
+
+Generation is synchronous; allow enough client, proxy, and backend request
+time for large batches. The endpoint does not import or modify cases.
+
 ### Reference & Report Functions
 
 #### `getReferenceFromNormalizedList(listOfCases, case_id)`

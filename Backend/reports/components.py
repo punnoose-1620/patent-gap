@@ -1023,7 +1023,9 @@ def claim_matrix_section(
                 else:
                     span_cmds.append(('VALIGN', (0, start_row), (1, start_row), 'TOP'))
 
-                table = Table(data, colWidths=col_widths, repeatRows=0)
+                # Feature counts bound the fragment size only when individual
+                # features (or an unabridged claim) aren't taller than a page.
+                table = Table(data, colWidths=col_widths, repeatRows=0 if cont else 1, splitInRow=1)
                 if cont:
                     table.setStyle(_matrix_continuation_table_style(
                         include_notes_column=matrix.include_notes_column,
@@ -1116,7 +1118,8 @@ def claim_chart_section(chart: ChartTable, styles: dict, *, available_width: flo
         ]
         if include_justification:
             chart_style_cmds.append(('BACKGROUND', (3, 1), (3, 1), S.BG))
-        table = Table([header, cells], colWidths=col_widths, repeatRows=1)
+        # A long claim or justification can make one row taller than a page.
+        table = Table([header, cells], colWidths=col_widths, repeatRows=1, splitInRow=1)
         table.setStyle(TableStyle(chart_style_cmds))
         row_block = [table, Spacer(1, 3 * mm)]
         if row_i == 0:
@@ -1236,6 +1239,10 @@ def cover_page_whats_new(
         f'A report on all new patent and product infringements found in patents '
         f'related to {related} patents.'
     )
+    return cover_page_portfolio_report(title, subtitle, generated_on, styles)
+
+
+def cover_page_portfolio_report(title: str, subtitle: str, generated_on: str, styles: dict) -> List:
     story: List = [
         Spacer(1, 45 * mm),
         _p(title, 'cover_title', styles),
@@ -1248,6 +1255,10 @@ def cover_page_whats_new(
     story.extend(cover_logo_block())
     story.append(PageBreak())
     return story
+
+
+def case_report_label(case_id: str, styles: dict) -> Paragraph:
+    return _p(f'Case ID: {case_id}', 'body', styles)
 
 
 def index_section(

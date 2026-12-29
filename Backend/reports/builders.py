@@ -1,13 +1,13 @@
 """
 Report builders — public entry points that assemble processors + components
-into PDF bytes for the three report families.
+into PDF bytes.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
 from io import BytesIO
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from PyPDF2 import PdfMerger, PdfReader, PdfWriter
@@ -24,9 +24,11 @@ from reports.components import (
     attorney_notes_section,
     available_content_width,
     build_pdf,
+    case_report_label,
     claim_chart_section,
     claim_matrix_section,
     claims_section,
+    cover_page_portfolio_report,
     cover_page_whats_new,
     documents_section,
     hit_info_section,
@@ -36,12 +38,15 @@ from reports.components import (
 from reports.data_processors import (
     IndexEntry,
     InfringementHit,
-    PortfolioChapterPlan,
     build_claim_chart,
     build_matrix,
+    case_report_bundle,
+    case_report_identity,
     collect_infringement_document_pdfs,
     extract_claims,
     extract_hit,
+    extract_patent_id,
+    extract_patent_info,
     filter_hits_by_kind,
     find_infringement_entry,
     format_generated_date,
@@ -49,10 +54,13 @@ from reports.data_processors import (
     header_title_hit_kind,
     header_title_patent_vs,
     load_case_bundle,
+    load_patent_report_cases,
+    load_patent_report_notes,
     mixed_kind_label,
     plan_whats_new_chapters,
+    resolve_patent_report_cases,
 )
-from reportlab.platypus import NextPageTemplate, PageBreak
+from reportlab.platypus import NextPageTemplate, PageBreak, Paragraph
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +438,7 @@ def _strip_blank_pages(pdf_bytes: bytes) -> bytes:
     return out.getvalue()
 
 
-def _merge_pdfs(parts: Sequence[bytes]) -> bytes:
+def _merge_pdfs(parts: Sequence[bytes], *, strip_blank: bool = True) -> bytes:
     if PdfMerger is None:
         # Fallback: return last non-empty part
         for p in reversed(parts):
@@ -445,7 +453,8 @@ def _merge_pdfs(parts: Sequence[bytes]) -> bytes:
     out = BytesIO()
     merger.write(out)
     merger.close()
-    return _strip_blank_pages(out.getvalue())
+    combined = out.getvalue()
+    return _strip_blank_pages(combined) if strip_blank else combined
 
 
 def _build_index_pdf(
@@ -793,12 +802,124 @@ def build_whats_new_report(
     return _merge_pdfs([cover_pdf, final_index, content_pdf2, *appendix_parts])
 
 
+class PatentReportsNotFound(LookupError):
+    """None of the supplied identifiers resolved to a reportable case."""
+
+
+_PATENT_REPORT_CHUNK = 24
+
+
+def build_patent_reports(
+    case_ids: Sequence[str], patent_ids: Sequence[str],
+) -> Tuple[bytes, str]:
+    """Build a portfolio-style report from selected cases, returning PDF and title."""
+    candidates = resolve_patent_report_cases(case_ids, patent_ids)
+    if not candidates:
+        raise PatentReportsNotFound('No cases matched the supplied IDs')
+    if PdfMerger is None or PdfReader is None:
+        raise RuntimeError('Batch reports require PyPDF2')
+
+    groups: Dict[tuple, List[dict]] = {}
+    for candidate in candidates:
+        patent_id, _ = case_report_identity(candidate)
+        key = ('patent', patent_id) if patent_id else ('case', candidate['_id'])
+        groups.setdefault(key, []).append(candidate)
+
+    ordered = [case for group in groups.values() for case in group]
+    loaded_cases = load_patent_report_cases([case['_id'] for case in ordered])
+    chapters: List[Tuple[dict, str]] = []
+    index_entries: List[IndexEntry] = []
+    for (kind, patent_id), group in groups.items():
+        present = [loaded_cases[case['_id']] for case in group if case['_id'] in loaded_cases]
+        if not present:
+            continue
+        first = present[0]
+        index_entries.append(IndexEntry(
+            entry_id=patent_id if kind == 'patent' else extract_patent_id(first),
+            title=extract_patent_info(first, {}).title,
+            marker=f'ch{len(chapters)}:group',
+        ))
+        chapters.extend((case, patent_id if kind == 'patent' else '') for case in present)
+
+    if not chapters:
+        raise PatentReportsNotFound('No cases matched the supplied IDs')
+    title = f'{len(chapters)} patent reports'
+    cover = _build_portfolio_cover(lambda styles: cover_page_portfolio_report(
+        title, 'Patent and product findings for the selected cases.',
+        format_generated_date(), styles,
+    ))
+    state = ReportState()
+    state.header_title = title
+    state.header_date = format_header_date()
+    # Page numbers fit on a single line in the index column, so the draft
+    # index determines the final index length without rendering all cases twice.
+    index_pages = _pdf_page_count(_build_index_pdf(index_entries, {}, state))
+    markers = {entry.marker for entry in index_entries}
+    page_map: Dict[str, int] = {}
+    content_parts: List[bytes] = []
+    appendix_parts: List[bytes] = []
+    pages_so_far = index_pages
+    for start in range(0, len(chapters), _PATENT_REPORT_CHUNK):
+        batch = chapters[start:start + _PATENT_REPORT_CHUNK]
+        notes_by_case = load_patent_report_notes([case['_id'] for case, _ in batch])
+        state = ReportState()
+        state.header_title = title
+        state.header_date = format_header_date()
+        state.page_offset = -pages_so_far
+        story: List = []
+        for i, (case, patent_id) in enumerate(batch):
+            case, patent, notes_map = case_report_bundle(case, notes_by_case.get(case['_id'], {}))
+            if patent_id:
+                patent.patent_id = patent_id
+            entries = [entry for entry in case.get('infringements') or [] if isinstance(entry, dict)]
+            parts, appendix_notes = _collect_appendices_for_hits([
+                extract_hit(entry, notes_map=notes_map) for entry in entries
+            ])
+            appendix_parts.extend(parts)
+            prefix = f'ch{start + i}:'
+            if i:
+                story.append(PageBreak())
+            if f'{prefix}group' in markers:
+                story.append(Marker(f'{prefix}group', state))
+            story.append(case_report_label(str(case['_id']), state.styles))
+            if len(entries) == 1:
+                story.extend(_story_single_hit_report(
+                    case, patent, entries[0], notes_map, state, marker_prefix=prefix,
+                    appendix_notes_by_id=appendix_notes,
+                ))
+            elif entries:
+                story.extend(_story_multi_hit_report(
+                    case, patent, entries, notes_map, state, marker_prefix=prefix,
+                    index_entries=[], appendix_notes_by_id=appendix_notes,
+                ))
+            else:
+                story.extend(_story_patent_block(patent, state.styles, state, f'{prefix}ref'))
+                story.extend(_story_ref_claims(patent, case, state.styles))
+                story.append(Paragraph('No patent or product findings for this case.', state.styles['body']))
+        content_pdf = build_pdf(story, state)
+        page_map.update(state.page_map)
+        pages_so_far += _pdf_page_count(content_pdf)
+        content_parts.append(content_pdf)
+
+    index_pdf = _build_index_pdf(index_entries, page_map, state)
+    if _pdf_page_count(index_pdf) != index_pages:
+        raise RuntimeError('Patent report index pagination changed')
+    # Do not strip pages after numbering the index and chapters.
+    return _merge_pdfs([cover, index_pdf, *content_parts, *appendix_parts], strip_blank=False), title
+
+
 def _build_cover_pdf(portfolio_name: str) -> bytes:
+    return _build_portfolio_cover(
+        lambda styles: cover_page_whats_new(portfolio_name, format_generated_date(), styles)
+    )
+
+
+def _build_portfolio_cover(build_story: Callable[[dict], List]) -> bytes:
     state = ReportState()
     state.show_header = False
     state.show_page_number = False
-    story = cover_page_whats_new(portfolio_name, format_generated_date(), state.styles)
-    # cover_page_whats_new ends with PageBreak — drop it for a single cover page
+    story = build_story(state.styles)
+    # A portfolio cover occupies one page.
     if story and isinstance(story[-1], PageBreak):
         story = story[:-1]
     return build_pdf(story, state, first_template='cover')

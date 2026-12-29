@@ -30,3 +30,4 @@ mcp-rag-vector-prompt.md
 /.cursor
 /canvases
 Backend/_tmp_cleanup_firm_accounts.py
+/Backend/tests

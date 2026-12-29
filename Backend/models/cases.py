@@ -696,7 +696,7 @@ def _cases_query_for_user(user_id, folder_id=None):
     return {'$and': [base, {'folders': key}]}
 
 
-def get_cases_by_query(query, include_fields=None, exclude_fields=None):
+def get_cases_by_query(query, include_fields=None, exclude_fields=None, *, raise_on_error=False):
     """
     Lean Mongo find for cases. Prefer this over getAllData for filtered loads.
     """
@@ -706,6 +706,7 @@ def get_cases_by_query(query, include_fields=None, exclude_fields=None):
         query or {},
         include_fields=include_fields,
         exclude_fields=exclude_fields,
+        raise_on_error=raise_on_error,
     )
 
 

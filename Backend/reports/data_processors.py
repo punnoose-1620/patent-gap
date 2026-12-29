@@ -9,12 +9,18 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from models.cases import get_case_by_id, get_unsorted_cases_for_user
+from infringement_score_filters import apply_infringement_filters_to_case
+from models.cases import (
+    construct_id_regex,
+    get_case_by_id,
+    get_cases_by_query,
+    get_unsorted_cases_for_user,
+)
 from models.folders import get_folder
-from models.notes import get_notes_for_case
+from models.notes import get_notes_for_case, get_notes_for_cases
 from reports.styles import MATCH_TICK_THRESHOLD, REPORT_MIN_SIMILARITY
 
 
@@ -1012,9 +1018,107 @@ def load_case_bundle(case_id: str) -> Tuple[dict, PatentInfo, Dict[str, dict]]:
     case = get_case_by_id(case_id)
     if not case:
         raise ValueError(f'Case not found: {case_id}')
-    notes_map = notes_by_key(str(case.get('_id') or case_id))
-    patent = extract_patent_info(case, notes_map)
-    return case, patent, notes_map
+    return case_report_bundle(case)
+
+
+def case_report_bundle(
+    case: dict, notes_map: Optional[Dict[str, dict]] = None,
+) -> Tuple[dict, PatentInfo, Dict[str, dict]]:
+    if notes_map is None:
+        notes_map = notes_by_key(str(case['_id']))
+    return case, extract_patent_info(case, notes_map), notes_map
+
+
+def load_patent_report_cases(case_ids: Sequence[str]) -> Dict[str, dict]:
+    """Fetch cases in bulk without loading unrelated reference attachments."""
+    return {
+        case['_id']: apply_infringement_filters_to_case(case)
+        for case in get_cases_by_query(
+            {'_id': {'$in': list(case_ids)}},
+            exclude_fields=['password', 'documents'], raise_on_error=True,
+        )
+    }
+
+
+def load_patent_report_notes(case_ids: Sequence[str]) -> Dict[str, Dict[str, dict]]:
+    notes_by_case: Dict[str, Dict[str, dict]] = {}
+    for note in get_notes_for_cases(list(case_ids)):
+        if note.get('section_key'):
+            notes_by_case.setdefault(note['case_id'], {})[str(note['section_key'])] = note
+    return notes_by_case
+
+
+_CASE_UPDATE_FIELDS = ('last_updated', 'updated_at', 'updated_date', 'lastUpdated')
+_CASE_CREATION_FIELDS = ('created_at', 'created_on', 'created_date', 'createdAt', 'added_at', 'date_added')
+_PATENT_ID_FIELDS = ('patent_id', 'patentId', 'patent_number', 'patentNumber', 'publication_number')
+_IMPORTED_CASE_SOURCES = {
+    'uspto', 'googlepatents', 'google_patents', 'freepatentsonline', 'free_patents_online',
+}
+
+
+def case_report_identity(case: dict) -> Tuple[str, str]:
+    """Prefer the imported case key over patent metadata and a reassigned owner."""
+    case_id = str(case['_id'])
+    parts = case_id.rsplit('_', 2)
+    if len(parts) == 3 and all(parts) and parts[0].lower() in _IMPORTED_CASE_SOURCES:
+        return parts[-1].upper(), parts[-2]
+    patent_id = next((_clean_text(case.get(key)) for key in _PATENT_ID_FIELDS
+                      if _clean_text(case.get(key))), '')
+    # Do not group unrelated manual cases if no actual patent number is stored.
+    return patent_id.upper(), _clean_text(case.get('created_by') or case.get('owner'))
+
+
+def _case_report_date(case: dict, fields: Sequence[str]) -> datetime:
+    for field in fields:
+        value = case.get(field)
+        if not value:
+            continue
+        try:
+            date = value if isinstance(value, datetime) else datetime.fromisoformat(
+                str(value).strip().replace('Z', '+00:00')
+            )
+            return date.astimezone(timezone.utc).replace(tzinfo=None) if date.tzinfo else date
+        except (ValueError, OverflowError):
+            continue
+    return datetime.min
+
+
+def resolve_patent_report_cases(
+    case_ids: Sequence[str], patent_ids: Sequence[str],
+) -> List[dict]:
+    """Resolve selectors in input order and keep the latest case per account and patent."""
+    exact_order = {case_id: rank for rank, case_id in reversed(list(enumerate(case_ids)))}
+    patent_order = {patent_id.upper(): rank + len(case_ids)
+                    for rank, patent_id in reversed(list(enumerate(patent_ids)))}
+    selectors = list(exact_order) + [
+        re.compile(construct_id_regex(patent_id), re.IGNORECASE)
+        for patent_id in patent_order
+    ]
+    if not selectors:
+        return []
+    candidates = get_cases_by_query(
+        {'_id': {'$in': selectors}},
+        include_fields=[*_PATENT_ID_FIELDS, 'created_by', 'owner',
+                        *_CASE_UPDATE_FIELDS, *_CASE_CREATION_FIELDS],
+        raise_on_error=True,
+    )
+    selected = {}
+    for case in candidates:
+        case_id = str(case['_id'])
+        patent_id, account = case_report_identity(case)
+        suffix = case_id.rsplit('_', 1)[-1].upper()
+        order = min(exact_order.get(case_id, float('inf')),
+                    patent_order.get(suffix, float('inf')))
+        key = ('account', patent_id, account) if patent_id and account else ('case', case_id)
+        rank = (_case_report_date(case, _CASE_UPDATE_FIELDS),
+                _case_report_date(case, _CASE_CREATION_FIELDS), case_id)
+        previous = selected.get(key)
+        if previous is None:
+            selected[key] = (order, rank, case)
+        else:
+            earlier = min(previous[0], order)
+            selected[key] = (earlier, rank, case) if rank > previous[1] else (earlier, *previous[1:])
+    return [case for _, _, case in sorted(selected.values(), key=lambda row: (row[0], str(row[2]['_id'])))]
 
 
 def header_title_patent_vs(patent_id: str, infringement_id: str) -> str:
