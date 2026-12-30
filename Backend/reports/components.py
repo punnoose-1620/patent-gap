@@ -1424,6 +1424,38 @@ def overview_statistics_section(
     ))
     story.append(Spacer(1, 3 * mm))
 
+    high_pct = int(round(S.MATCH_TICK_THRESHOLD * 100))
+    medium_pct = int(round(S.REPORT_MIN_SIMILARITY * 100))
+    story.append(_p('Product Similarity', 'section_title', styles))
+    story.append(Spacer(1, 2 * mm))
+    band_header = [
+        _p('High', 'table_header', styles),
+        _p('Medium', 'table_header', styles),
+        _p('Low', 'table_header', styles),
+        _p('No product findings', 'table_header', styles),
+    ]
+    band_totals = [
+        _overview_cell(str(stats.patents_high_similarity), styles),
+        _overview_cell(str(stats.patents_medium_similarity), styles),
+        _overview_cell(str(stats.patents_low_similarity), styles),
+        _overview_cell(str(stats.patents_without_product_findings), styles),
+    ]
+    story.append(_overview_table(
+        [band_header, band_totals],
+        [width * part for part in (0.22, 0.22, 0.22, 0.34)],
+    ))
+    story.append(Spacer(1, 2 * mm))
+    story.append(_p(
+        f'Grading uses each patent\'s best product score. '
+        f'High is {high_pct}% and above. '
+        f'Medium is {medium_pct}% to just under {high_pct}%. '
+        f'Low is below {medium_pct}%. '
+        f'No product findings means the patent has no stored product hit.',
+        'body',
+        styles,
+    ))
+    story.append(Spacer(1, 3 * mm))
+
     story.append(_p('Firms', 'section_title', styles))
     firm_header = [
         _p('Firm', 'table_header', styles),

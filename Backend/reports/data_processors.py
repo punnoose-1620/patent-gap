@@ -491,6 +491,10 @@ class OverviewStats:
     patents_with_products: int = 0
     patents_with_patent_findings_only: int = 0
     patents_without_findings: int = 0
+    patents_high_similarity: int = 0
+    patents_medium_similarity: int = 0
+    patents_low_similarity: int = 0
+    patents_without_product_findings: int = 0
     product_hits: int = 0
     patent_hits: int = 0
     best_product_score: Optional[float] = None
@@ -519,6 +523,17 @@ def _case_owner_name(case: dict) -> str:
 def _display_firm_name(name: str) -> str:
     cleaned = re.sub(r'\s+User\s+\d+$', '', name or '', flags=re.IGNORECASE).strip()
     return cleaned or name
+
+
+def product_similarity_band(product_count: int, score: Optional[float]) -> str:
+    """Grade one patent by its best stored product score."""
+    if not product_count:
+        return 'none'
+    if score is not None and float(score) >= MATCH_TICK_THRESHOLD:
+        return 'high'
+    if score is not None and float(score) >= REPORT_MIN_SIMILARITY:
+        return 'medium'
+    return 'low'
 
 
 def best_product_score(entry: dict) -> Optional[float]:
@@ -665,6 +680,15 @@ def build_overview_stats(
             stats.patents_with_patent_findings_only += 1
         else:
             stats.patents_without_findings += 1
+        band = product_similarity_band(row.product_count, row.best_product_score)
+        if band == 'high':
+            stats.patents_high_similarity += 1
+        elif band == 'medium':
+            stats.patents_medium_similarity += 1
+        elif band == 'low':
+            stats.patents_low_similarity += 1
+        else:
+            stats.patents_without_product_findings += 1
 
     ordered_firms: List[OverviewFirmBlock] = []
     for block in firms.values():
