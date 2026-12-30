@@ -4051,12 +4051,42 @@ def _paged_admin_report_pdf(session, *, page_number=None, start_point=None, coun
       f"?start_point={page['next_start']}&count={page['next_count']}"
       f"&page_number={page['next_page']}"
     )
+  include_overview = page['start_point'] == 1
+  overview_note = None
+  slice_note = None
+  if include_overview:
+    if page['end_point'] < page['total']:
+      overview_note = (
+        f"This report shows the first {page['count']} patents from the overview above. "
+        f"Those patents are ordered by relevance. "
+        f"Use the link on the last page to generate and download the next "
+        f"{page['next_count']} of the {page['total']} patents."
+      )
+    else:
+      overview_note = (
+        f"This report shows all {page['total']} patents from the overview above. "
+        "Those patents are ordered by relevance."
+      )
+  else:
+    slice_note = (
+      f"This report shows patents {page['start_point']}-{page['end_point']} of {page['total']}. "
+      "Those patents are ordered by relevance."
+    )
+    if page['next_count'] is not None:
+      slice_note += (
+        f" Use the link on the last page to generate and download the next "
+        f"{page['next_count']} of the {page['total']} patents."
+      )
   return render_patent_report_groups(
     page['groups'],
     title=title,
     subtitle=subtitle,
     next_report_url=next_url,
     next_report_label=next_label,
+    overview_groups=session.get('patent_groups') if include_overview else None,
+    overview_note=overview_note,
+    include_overview=include_overview,
+    slice_note=slice_note,
   )
 
 

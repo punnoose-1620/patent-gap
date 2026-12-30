@@ -1347,6 +1347,140 @@ def index_section(
     return story
 
 
+def _overview_cell(text: str, styles: dict, *, left: bool = False, score: Optional[float] = None) -> Paragraph:
+    style = styles['table_cell_left'] if left else styles['table_cell']
+    if score is not None and float(score) >= S.MATCH_TICK_THRESHOLD:
+        style = ParagraphStyle(
+            'PGOverviewScoreHigh',
+            parent=style,
+            textColor=S.TICK_TEXT,
+            fontName=S.FONTS['body_bold'],
+        )
+    return Paragraph(_escape_xml(_dash(text)).replace('\n', '<br/>'), style)
+
+
+def _overview_table(rows: List[list], col_widths: List[float], *, left_cols: Sequence[int] = ()) -> Table:
+    table = Table(rows, colWidths=col_widths, repeatRows=1, splitInRow=1)
+    commands = [
+        ('BACKGROUND', (0, 0), (-1, 0), S.DEEP),
+        ('TEXTCOLOR', (0, 0), (-1, 0), S.WHITE),
+        ('FONTNAME', (0, 0), (-1, 0), S.FONTS['body_bold']),
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        ('GRID', (0, 0), (-1, -1), S.TABLE_BORDER_WIDTH, S.TABLE_BORDER),
+        ('LEFTPADDING', (0, 0), (-1, -1), 3),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 3),
+        ('TOPPADDING', (0, 0), (-1, -1), 3),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+        ('BACKGROUND', (0, 1), (-1, -1), S.SURF),
+    ]
+    for col in left_cols:
+        commands.append(('ALIGN', (col, 1), (col, -1), 'LEFT'))
+    table.setStyle(TableStyle(commands))
+    return table
+
+
+def overview_statistics_section(
+    stats,
+    styles: dict,
+    *,
+    note: str = '',
+    marker: Optional[Marker] = None,
+    available_width: Optional[float] = None,
+) -> List:
+    """Firm-grouped overview tables in the shared report style."""
+    from reports.data_processors import OverviewStats
+
+    if not isinstance(stats, OverviewStats):
+        stats = OverviewStats()
+    width = available_width if available_width is not None else available_content_width()
+    story: List = []
+    if marker is not None:
+        story.append(marker)
+    story.append(_p('Overview Statistics', 'section_title', styles))
+    story.append(Spacer(1, 3 * mm))
+
+    header = [
+        _p('Patents', 'table_header', styles),
+        _p('With products', 'table_header', styles),
+        _p('Patent findings only', 'table_header', styles),
+        _p('No findings', 'table_header', styles),
+        _p('Product hits', 'table_header', styles),
+        _p('Patent hits', 'table_header', styles),
+        _p('Best product score', 'table_header', styles),
+    ]
+    totals = [
+        _overview_cell(str(stats.patent_count), styles),
+        _overview_cell(str(stats.patents_with_products), styles),
+        _overview_cell(str(stats.patents_with_patent_findings_only), styles),
+        _overview_cell(str(stats.patents_without_findings), styles),
+        _overview_cell(str(stats.product_hits), styles),
+        _overview_cell(str(stats.patent_hits), styles),
+        _overview_cell(_pct(stats.best_product_score), styles, score=stats.best_product_score),
+    ]
+    story.append(_overview_table(
+        [header, totals],
+        [width * part for part in (0.12, 0.14, 0.18, 0.13, 0.13, 0.13, 0.17)],
+    ))
+    story.append(Spacer(1, 3 * mm))
+
+    story.append(_p('Firms', 'section_title', styles))
+    firm_header = [
+        _p('Firm', 'table_header', styles),
+        _p('Patents', 'table_header', styles),
+        _p('With products', 'table_header', styles),
+        _p('Products found', 'table_header', styles),
+        _p('Best product score', 'table_header', styles),
+        _p('No findings', 'table_header', styles),
+    ]
+    firm_rows = [firm_header]
+    for block in stats.firms:
+        firm_rows.append([
+            _overview_cell(block.firm, styles, left=True),
+            _overview_cell(str(block.patent_count), styles),
+            _overview_cell(str(block.patents_with_products), styles),
+            _overview_cell(str(block.product_count), styles),
+            _overview_cell(_pct(block.best_product_score), styles, score=block.best_product_score),
+            _overview_cell(str(block.patents_without_findings), styles),
+        ])
+    if len(firm_rows) == 1:
+        firm_rows.append([_overview_cell('—', styles)] * 6)
+    story.append(_overview_table(
+        firm_rows,
+        [width * part for part in (0.34, 0.12, 0.14, 0.14, 0.14, 0.12)],
+        left_cols=(0,),
+    ))
+
+    patent_header = [
+        _p('Patent', 'table_header', styles),
+        _p('Title', 'table_header', styles),
+        _p('Owner', 'table_header', styles),
+        _p('Products', 'table_header', styles),
+        _p('Best product score', 'table_header', styles),
+        _p('Patent findings', 'table_header', styles),
+    ]
+    patent_widths = [width * part for part in (0.18, 0.30, 0.22, 0.10, 0.10, 0.10)]
+    for block in stats.firms:
+        story.append(Spacer(1, 3 * mm))
+        story.append(_p(block.firm, 'section_title', styles))
+        rows = [patent_header]
+        for row in block.patents:
+            rows.append([
+                _overview_cell(row.patent_id, styles),
+                _overview_cell(row.title, styles, left=True),
+                _overview_cell(row.owner, styles, left=True),
+                _overview_cell(str(row.product_count), styles),
+                _overview_cell(_pct(row.best_product_score), styles, score=row.best_product_score),
+                _overview_cell(str(row.patent_finding_count), styles),
+            ])
+        story.append(_overview_table(rows, patent_widths, left_cols=(1, 2)))
+
+    if note:
+        story.append(Spacer(1, 3 * mm))
+        story.append(_p(note, 'body', styles))
+    return story
+
+
 def available_content_width(pagesize=S.PAGE_PORTRAIT) -> float:
     w, _ = pagesize
     return w - S.MARGIN_LEFT - S.MARGIN_RIGHT

@@ -600,8 +600,14 @@ and return one page. Ranking puts the highest product similarity first, then
 patent-only findings, then cases with no reportable finding. The same patent
 from different accounts stays together and counts as one patent on the page.
 The first paged response creates a session, stores that ranked case list, and
-returns the session id in `X-Report-Session-Id`. The PDF ends with a link such
-as `Get Next 20/N Patent Reports`. That link calls
+returns the session id in `X-Report-Session-Id`. That first PDF is ordered as
+cover, index, overview statistics, then the patent chapters. The index includes
+an Overview Statistics entry. The overview groups every saved patent by firm or
+owner and sorts those groups by relevance. A note after the overview says that
+the file contains the first page of patents, that those patents are ordered by
+relevance, and that the last-page link downloads the next page. Later pages keep
+the cover and index, add a short range note, and omit the full overview. The PDF
+ends with a link such as `Get Next 20/N Patent Reports`. That link calls
 `GET /api/report/patent-reports/session/<session_id>` with `start_point`,
 `count`, and `page_number`. The follow-up download does not use the admin
 bearer token and can only return patents saved on that session, including the

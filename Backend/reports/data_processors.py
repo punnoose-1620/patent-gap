@@ -462,6 +462,247 @@ def best_report_similarity(entry: dict) -> Optional[float]:
     return None
 
 
+@dataclass
+class OverviewPatentRow:
+    patent_id: str
+    title: str
+    owner: str
+    product_count: int
+    best_product_score: Optional[float]
+    patent_finding_count: int
+    relevance: Tuple[int, float] = (0, 0.0)
+
+
+@dataclass
+class OverviewFirmBlock:
+    firm: str
+    patents: List[OverviewPatentRow] = field(default_factory=list)
+    patent_count: int = 0
+    patents_with_products: int = 0
+    product_count: int = 0
+    best_product_score: Optional[float] = None
+    patents_without_findings: int = 0
+    relevance: Tuple[int, float] = (0, 0.0)
+
+
+@dataclass
+class OverviewStats:
+    patent_count: int = 0
+    patents_with_products: int = 0
+    patents_with_patent_findings_only: int = 0
+    patents_without_findings: int = 0
+    product_hits: int = 0
+    patent_hits: int = 0
+    best_product_score: Optional[float] = None
+    firms: List[OverviewFirmBlock] = field(default_factory=list)
+
+
+def _case_account_id(case: dict) -> str:
+    created = _clean_text(case.get('created_by') or case.get('assigned_to') or case.get('owner'))
+    if created:
+        return created
+    _patent_id, account_id = case_report_identity(case)
+    return account_id
+
+
+def _case_owner_name(case: dict) -> str:
+    info = extract_patent_info(case, {})
+    names = [name for name in info.assignees if name]
+    if not names:
+        for value in _as_list(case.get('owners') or case.get('owner')):
+            name = _person_name(value)
+            if name and name not in names:
+                names.append(name)
+    return ', '.join(names) if names else '—'
+
+
+def _display_firm_name(name: str) -> str:
+    cleaned = re.sub(r'\s+User\s+\d+$', '', name or '', flags=re.IGNORECASE).strip()
+    return cleaned or name
+
+
+def best_product_score(entry: dict) -> Optional[float]:
+    """Highest stored product score, including scores below the report cutoff."""
+    if not isinstance(entry, dict):
+        return None
+    scores: List[float] = []
+    for row in list(entry.get('infringements') or []) + list(entry.get('similar_claims') or []):
+        if not isinstance(row, dict):
+            continue
+        score = row.get('calculated_similarity_score', row.get('similarity_score'))
+        if isinstance(score, (int, float)):
+            scores.append(float(score))
+    for key in ('similarity_score', 'average_similarity', 'risk_score'):
+        score = entry.get(key)
+        if isinstance(score, (int, float)):
+            scores.append(float(score))
+    return max(scores) if scores else None
+
+
+def _case_firm_name(case: dict, account_names: Dict[str, str]) -> str:
+    for key in ('managing_firm', 'firm_name', 'firm'):
+        value = _clean_text(case.get(key))
+        if value:
+            return value
+    account_id = _case_account_id(case)
+    if account_id and account_names.get(account_id):
+        return _display_firm_name(account_names[account_id])
+    owner = _case_owner_name(case)
+    if owner and owner != '—':
+        return owner
+    return 'Unassigned'
+
+
+def account_names_for_cases(cases: Sequence[dict]) -> Dict[str, str]:
+    """Resolve account display names. Missing profiles fall back to the account id."""
+    names: Dict[str, str] = {}
+    try:
+        from models.users import get_user_profile
+    except Exception:
+        get_user_profile = None
+    for case in cases:
+        account_id = _case_account_id(case)
+        if not account_id or account_id in names:
+            continue
+        label = account_id
+        if get_user_profile is not None:
+            try:
+                profile = get_user_profile(account_id) or {}
+                label = _clean_text(
+                    profile.get('full_name')
+                    or profile.get('name')
+                    or profile.get('company')
+                    or profile.get('organization')
+                ) or account_id
+            except Exception:
+                label = account_id
+        names[account_id] = label
+    return names
+
+
+def _group_cases(group: dict, loaded: Dict[str, dict]) -> List[dict]:
+    return [
+        loaded[case_id]
+        for case_id in group.get('case_ids') or []
+        if case_id in loaded
+    ]
+
+
+def _patent_overview_row(
+    group: dict,
+    loaded: Dict[str, dict],
+    account_names: Dict[str, str],
+) -> Optional[Tuple[str, OverviewPatentRow]]:
+    present = _group_cases(group, loaded)
+    if not present:
+        return None
+    first = present[0]
+    patent_id = str(group.get('patent_id') or extract_patent_id(first) or '')
+    title = extract_patent_info(first, {}).title
+    owners = []
+    for case in present:
+        owner = _case_owner_name(case)
+        if owner != '—' and owner not in owners:
+            owners.append(owner)
+    product_ids = set()
+    patent_hits = 0
+    product_scores: List[float] = []
+    relevance = (0, 0.0)
+    for case in present:
+        relevance = max(relevance, case_report_relevance(case))
+        for entry in case.get('infringements') or []:
+            if not isinstance(entry, dict):
+                continue
+            if classify_hit(entry) == 'product':
+                product_ids.add(hit_entry_id(entry))
+                score = best_product_score(entry)
+                if score is not None:
+                    product_scores.append(score)
+            else:
+                patent_hits += 1
+    row = OverviewPatentRow(
+        patent_id=patent_id or '—',
+        title=title,
+        owner=', '.join(owners) if owners else '—',
+        product_count=len(product_ids),
+        best_product_score=max(product_scores) if product_scores else None,
+        patent_finding_count=patent_hits,
+        relevance=relevance,
+    )
+    firm = _case_firm_name(first, account_names)
+    return firm, row
+
+
+def build_overview_stats(
+    groups: Sequence[dict],
+    loaded_cases: Optional[Dict[str, dict]] = None,
+) -> OverviewStats:
+    """Build firm-grouped overview counts for the admin patent report."""
+    case_ids = [case_id for group in groups for case_id in group.get('case_ids') or []]
+    loaded = loaded_cases if loaded_cases is not None else (
+        load_patent_report_cases(case_ids) if case_ids else {}
+    )
+    account_names = account_names_for_cases(list(loaded.values()))
+    firms: Dict[str, OverviewFirmBlock] = {}
+    stats = OverviewStats()
+    for group in groups:
+        built = _patent_overview_row(group, loaded, account_names)
+        if built is None:
+            continue
+        firm_name, row = built
+        block = firms.setdefault(firm_name, OverviewFirmBlock(firm=firm_name))
+        block.patents.append(row)
+        stats.patent_count += 1
+        stats.product_hits += row.product_count
+        stats.patent_hits += row.patent_finding_count
+        if row.best_product_score is not None:
+            stats.best_product_score = max(
+                stats.best_product_score or 0.0, row.best_product_score,
+            )
+        if row.product_count:
+            stats.patents_with_products += 1
+        elif row.patent_finding_count:
+            stats.patents_with_patent_findings_only += 1
+        else:
+            stats.patents_without_findings += 1
+
+    ordered_firms: List[OverviewFirmBlock] = []
+    for block in firms.values():
+        block.patents.sort(key=lambda row: (row.owner.lower(), -row.relevance[0], -row.relevance[1], row.patent_id))
+        # Keep owners together, then relevance inside each owner.
+        owners: Dict[str, List[OverviewPatentRow]] = {}
+        for row in block.patents:
+            owners.setdefault(row.owner, []).append(row)
+        owner_blocks = []
+        for owner, rows in owners.items():
+            rows.sort(key=lambda row: (-row.relevance[0], -row.relevance[1], row.patent_id))
+            owner_score = max((row.relevance for row in rows), default=(0, 0.0))
+            owner_blocks.append((owner_score, owner.lower(), rows))
+        owner_blocks.sort(key=lambda item: (-item[0][0], -item[0][1], item[1]))
+        block.patents = [row for _score, _owner, rows in owner_blocks for row in rows]
+        block.patent_count = len(block.patents)
+        block.patents_with_products = sum(1 for row in block.patents if row.product_count)
+        block.product_count = sum(row.product_count for row in block.patents)
+        block.patents_without_findings = sum(
+            1 for row in block.patents if not row.product_count and not row.patent_finding_count
+        )
+        scores = [row.best_product_score for row in block.patents if row.best_product_score is not None]
+        block.best_product_score = max(scores) if scores else None
+        block.relevance = max((row.relevance for row in block.patents), default=(0, 0.0))
+        ordered_firms.append(block)
+
+    ordered_firms.sort(
+        key=lambda block: (
+            block.firm == 'Unassigned',
+            -block.relevance[0],
+            -block.relevance[1],
+            block.firm.lower(),
+        )
+    )
+    stats.firms = ordered_firms
+    return stats
+
+
 def case_report_relevance(case: dict) -> Tuple[int, float]:
     """
     Rank one case for the paged admin report.

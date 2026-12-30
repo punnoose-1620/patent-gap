@@ -33,6 +33,7 @@ from reports.components import (
     documents_section,
     hit_info_section,
     index_section,
+    overview_statistics_section,
     patent_info_section,
 )
 from reports.data_processors import (
@@ -60,8 +61,9 @@ from reports.data_processors import (
     mixed_kind_label,
     plan_whats_new_chapters,
     resolve_patent_report_cases,
+    build_overview_stats,
 )
-from reportlab.platypus import NextPageTemplate, PageBreak, Paragraph
+from reportlab.platypus import NextPageTemplate, PageBreak, Paragraph, Spacer
 
 
 # ---------------------------------------------------------------------------
@@ -854,6 +856,30 @@ def build_patent_reports(
     return render_patent_report_groups(patent_report_groups(candidates))
 
 
+def _build_overview_pdf(
+    stats,
+    note: str,
+    header_title: str,
+    header_date: str,
+    *,
+    page_offset: int,
+) -> Tuple[bytes, Dict[str, int]]:
+    state = ReportState()
+    state.header_title = header_title
+    state.header_date = header_date
+    state.show_header = True
+    state.show_page_number = True
+    state.page_offset = page_offset
+    story = overview_statistics_section(
+        stats,
+        state.styles,
+        note=note,
+        marker=Marker('overview', state),
+        available_width=available_content_width(S.PAGE_PORTRAIT),
+    )
+    return build_pdf(story, state, first_template='portrait'), dict(state.page_map)
+
+
 def render_patent_report_groups(
     groups: Sequence[Dict[str, Any]],
     *,
@@ -861,6 +887,10 @@ def render_patent_report_groups(
     subtitle: str = 'Patent and product findings for the selected cases.',
     next_report_url: Optional[str] = None,
     next_report_label: Optional[str] = None,
+    overview_groups: Optional[Sequence[Dict[str, Any]]] = None,
+    overview_note: Optional[str] = None,
+    include_overview: bool = True,
+    slice_note: Optional[str] = None,
 ) -> Tuple[bytes, str]:
     """Render an already ordered set of patent groups into one PDF."""
     if PdfMerger is None or PdfReader is None:
@@ -870,6 +900,12 @@ def render_patent_report_groups(
     loaded_cases = load_patent_report_cases(case_ids) if case_ids else {}
     chapters: List[Tuple[dict, str]] = []
     index_entries: List[IndexEntry] = []
+    if include_overview:
+        index_entries.append(IndexEntry(
+            entry_id='',
+            title='Overview Statistics',
+            marker='overview',
+        ))
     for group in groups:
         patent_id = str(group.get('patent_id') or '')
         present = [
@@ -901,9 +937,36 @@ def render_patent_report_groups(
     index_pages = _pdf_page_count(_build_index_pdf(index_entries, {}, state))
     markers = {entry.marker for entry in index_entries}
     page_map: Dict[str, int] = {}
+    overview_pdf = None
+    overview_pages = 0
+    if include_overview:
+        overview_source = list(overview_groups) if overview_groups is not None else list(groups)
+        overview_ids = [
+            case_id
+            for group in overview_source
+            for case_id in group.get('case_ids') or []
+        ]
+        overview_loaded = dict(loaded_cases)
+        missing_ids = [case_id for case_id in overview_ids if case_id not in overview_loaded]
+        if missing_ids:
+            overview_loaded.update(load_patent_report_cases(missing_ids))
+        stats = build_overview_stats(overview_source, overview_loaded)
+        note = overview_note if overview_note is not None else (
+            'The patent chapters below are ordered by relevance.'
+        )
+        draft_pdf, _draft_map = _build_overview_pdf(
+            stats, note, title, format_header_date(), page_offset=0,
+        )
+        overview_pages = _pdf_page_count(draft_pdf)
+        overview_pdf, overview_map = _build_overview_pdf(
+            stats, note, title, format_header_date(), page_offset=-index_pages,
+        )
+        if _pdf_page_count(overview_pdf) != overview_pages:
+            raise RuntimeError('Patent report overview pagination changed')
+        page_map.update(overview_map)
     content_parts: List[bytes] = []
     appendix_parts: List[bytes] = []
-    pages_so_far = index_pages
+    pages_so_far = index_pages + overview_pages
     for start in range(0, len(chapters), _PATENT_REPORT_CHUNK):
         batch = chapters[start:start + _PATENT_REPORT_CHUNK]
         notes_by_case = load_patent_report_notes([case['_id'] for case, _ in batch])
@@ -912,6 +975,9 @@ def render_patent_report_groups(
         state.header_date = format_header_date()
         state.page_offset = -pages_so_far
         story: List = []
+        if slice_note and start == 0:
+            story.append(Paragraph(slice_note, state.styles['body']))
+            story.append(Spacer(1, 12))
         for i, (case, patent_id) in enumerate(batch):
             case, patent, notes_map = case_report_bundle(case, notes_by_case.get(case['_id'], {}))
             if patent_id:
@@ -949,19 +1015,32 @@ def render_patent_report_groups(
     index_pdf = _build_index_pdf(index_entries, page_map, state)
     if _pdf_page_count(index_pdf) != index_pages:
         raise RuntimeError('Patent report index pagination changed')
-    parts = [cover, index_pdf, *content_parts, *appendix_parts]
+    parts = [cover, index_pdf]
+    if overview_pdf is not None:
+        parts.append(overview_pdf)
+    parts.extend(content_parts)
+    parts.extend(appendix_parts)
     if next_report_url and next_report_label:
-        parts.append(_build_next_report_pdf(next_report_label, next_report_url, title))
+        appendix_pages = sum(_pdf_page_count(part) for part in appendix_parts)
+        parts.append(_build_next_report_pdf(
+            next_report_label,
+            next_report_url,
+            title,
+            page_offset=-(pages_so_far + appendix_pages),
+        ))
     # Do not strip pages after numbering the index and chapters.
     return _merge_pdfs(parts, strip_blank=False), title
 
 
-def _build_next_report_pdf(label: str, url: str, header_title: str) -> bytes:
+def _build_next_report_pdf(
+    label: str, url: str, header_title: str, *, page_offset: int = 0,
+) -> bytes:
     from xml.sax.saxutils import escape
 
     state = ReportState()
     state.header_title = header_title
     state.header_date = format_header_date()
+    state.page_offset = page_offset
     safe_url = escape(url, {'"': '&quot;'})
     safe_label = escape(label)
     story = [
