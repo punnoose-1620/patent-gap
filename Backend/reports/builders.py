@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from io import BytesIO
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from PyPDF2 import PdfMerger, PdfReader, PdfWriter
@@ -42,6 +42,7 @@ from reports.data_processors import (
     build_matrix,
     case_report_bundle,
     case_report_identity,
+    case_report_relevance,
     collect_infringement_document_pdfs,
     extract_claims,
     extract_hit,
@@ -809,6 +810,40 @@ class PatentReportsNotFound(LookupError):
 _PATENT_REPORT_CHUNK = 24
 
 
+def patent_report_groups(candidates: Sequence[dict]) -> List[Dict[str, Any]]:
+    """Keep same-patent cases adjacent, in the order the candidates arrive."""
+    groups: Dict[tuple, List[dict]] = {}
+    for candidate in candidates:
+        patent_id, _ = case_report_identity(candidate)
+        key = ('patent', patent_id) if patent_id else ('case', str(candidate['_id']))
+        groups.setdefault(key, []).append(candidate)
+    ordered: List[Dict[str, Any]] = []
+    for (kind, patent_id), group in groups.items():
+        ordered.append({
+            'patent_id': patent_id if kind == 'patent' else '',
+            'case_ids': [str(case['_id']) for case in group],
+        })
+    return ordered
+
+
+def rank_patent_report_groups(groups: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Order patent groups by the strongest product finding, then patent finding."""
+    case_ids = [case_id for group in groups for case_id in group.get('case_ids') or []]
+    loaded = load_patent_report_cases(case_ids) if case_ids else {}
+
+    def group_key(item: Tuple[int, Dict[str, Any]]) -> tuple:
+        index, group = item
+        scores = [
+            case_report_relevance(loaded[case_id])
+            for case_id in group.get('case_ids') or []
+            if case_id in loaded
+        ]
+        tier, score = max(scores) if scores else (0, 0.0)
+        return (-tier, -score, index)
+
+    return [group for _, group in sorted(enumerate(groups), key=group_key)]
+
+
 def build_patent_reports(
     case_ids: Sequence[str], patent_ids: Sequence[str],
 ) -> Tuple[bytes, str]:
@@ -816,37 +851,47 @@ def build_patent_reports(
     candidates = resolve_patent_report_cases(case_ids, patent_ids)
     if not candidates:
         raise PatentReportsNotFound('No cases matched the supplied IDs')
+    return render_patent_report_groups(patent_report_groups(candidates))
+
+
+def render_patent_report_groups(
+    groups: Sequence[Dict[str, Any]],
+    *,
+    title: Optional[str] = None,
+    subtitle: str = 'Patent and product findings for the selected cases.',
+    next_report_url: Optional[str] = None,
+    next_report_label: Optional[str] = None,
+) -> Tuple[bytes, str]:
+    """Render an already ordered set of patent groups into one PDF."""
     if PdfMerger is None or PdfReader is None:
         raise RuntimeError('Batch reports require PyPDF2')
 
-    groups: Dict[tuple, List[dict]] = {}
-    for candidate in candidates:
-        patent_id, _ = case_report_identity(candidate)
-        key = ('patent', patent_id) if patent_id else ('case', candidate['_id'])
-        groups.setdefault(key, []).append(candidate)
-
-    ordered = [case for group in groups.values() for case in group]
-    loaded_cases = load_patent_report_cases([case['_id'] for case in ordered])
+    case_ids = [case_id for group in groups for case_id in group.get('case_ids') or []]
+    loaded_cases = load_patent_report_cases(case_ids) if case_ids else {}
     chapters: List[Tuple[dict, str]] = []
     index_entries: List[IndexEntry] = []
-    for (kind, patent_id), group in groups.items():
-        present = [loaded_cases[case['_id']] for case in group if case['_id'] in loaded_cases]
+    for group in groups:
+        patent_id = str(group.get('patent_id') or '')
+        present = [
+            loaded_cases[case_id]
+            for case_id in group.get('case_ids') or []
+            if case_id in loaded_cases
+        ]
         if not present:
             continue
         first = present[0]
         index_entries.append(IndexEntry(
-            entry_id=patent_id if kind == 'patent' else extract_patent_id(first),
+            entry_id=patent_id or extract_patent_id(first),
             title=extract_patent_info(first, {}).title,
             marker=f'ch{len(chapters)}:group',
         ))
-        chapters.extend((case, patent_id if kind == 'patent' else '') for case in present)
+        chapters.extend((case, patent_id) for case in present)
 
     if not chapters:
         raise PatentReportsNotFound('No cases matched the supplied IDs')
-    title = f'{len(chapters)} patent reports'
+    title = title or f'{len(chapters)} patent reports'
     cover = _build_portfolio_cover(lambda styles: cover_page_portfolio_report(
-        title, 'Patent and product findings for the selected cases.',
-        format_generated_date(), styles,
+        title, subtitle, format_generated_date(), styles,
     ))
     state = ReportState()
     state.header_title = title
@@ -904,8 +949,30 @@ def build_patent_reports(
     index_pdf = _build_index_pdf(index_entries, page_map, state)
     if _pdf_page_count(index_pdf) != index_pages:
         raise RuntimeError('Patent report index pagination changed')
+    parts = [cover, index_pdf, *content_parts, *appendix_parts]
+    if next_report_url and next_report_label:
+        parts.append(_build_next_report_pdf(next_report_label, next_report_url, title))
     # Do not strip pages after numbering the index and chapters.
-    return _merge_pdfs([cover, index_pdf, *content_parts, *appendix_parts], strip_blank=False), title
+    return _merge_pdfs(parts, strip_blank=False), title
+
+
+def _build_next_report_pdf(label: str, url: str, header_title: str) -> bytes:
+    from xml.sax.saxutils import escape
+
+    state = ReportState()
+    state.header_title = header_title
+    state.header_date = format_header_date()
+    safe_url = escape(url, {'"': '&quot;'})
+    safe_label = escape(label)
+    story = [
+        Paragraph(safe_label, state.styles['section_title']),
+        Paragraph(
+            f'<link href="{safe_url}" color="blue">{safe_label}</link>',
+            state.styles['body'],
+        ),
+        Paragraph(safe_url, state.styles['body']),
+    ]
+    return build_pdf(story, state)
 
 
 def _build_cover_pdf(portfolio_name: str) -> bytes:

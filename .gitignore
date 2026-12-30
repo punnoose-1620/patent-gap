@@ -20,6 +20,7 @@ env
 logs/
 Backend/.env
 Backend/.env
+Backend/admin_report_sessions/
 .cursor/settings.json
 /new-case-structure
 /Backend/tester_scripts

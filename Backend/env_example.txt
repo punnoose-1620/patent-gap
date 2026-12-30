@@ -5,6 +5,8 @@ DEBUG=True
 
 # Admin-only cross-account PDF reports (disabled when unset).
 # ADMIN_REPORT_TOKEN=replace-with-a-long-random-secret
+# Optional persistent folder for paged admin report sessions.
+# ADMIN_REPORT_SESSION_DIR=
 
 # OpenAI API Configuration (for text embeddings)
 # OPENAI_API_KEY=sk-your-key-here

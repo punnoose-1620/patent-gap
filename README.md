@@ -595,6 +595,19 @@ Within an account, a duplicate with the latest update wins, falling back to
 creation time when no update timestamp is available. If both timestamps are
 missing or tied, the case ID provides a stable tie-break.
 
+Optional JSON fields `page_limit` and `page_number` rank the matched patents
+and return one page. Ranking puts the highest product similarity first, then
+patent-only findings, then cases with no reportable finding. The same patent
+from different accounts stays together and counts as one patent on the page.
+The first paged response creates a session, stores that ranked case list, and
+returns the session id in `X-Report-Session-Id`. The PDF ends with a link such
+as `Get Next 20/N Patent Reports`. That link calls
+`GET /api/report/patent-reports/session/<session_id>` with `start_point`,
+`count`, and `page_number`. The follow-up download does not use the admin
+bearer token and can only return patents saved on that session, including the
+full saved set if the caller asks for it. Sessions expire after 30 days.
+`ADMIN_REPORT_SESSION_DIR` can point the session files at a persistent folder.
+
 Generation is synchronous; allow enough client, proxy, and backend request
 time for large batches. The endpoint does not import or modify cases.
 

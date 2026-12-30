@@ -3958,14 +3958,128 @@ def api_report_patent_reports():
   if not any(selectors.values()):
     return jsonify({'success': False, 'message': 'Supply at least one case ID or patent ID'}), 400
 
+  page_limit = payload.get('page_limit')
+  page_number = payload.get('page_number', 1)
+  if page_limit is not None and (
+    isinstance(page_limit, bool) or not isinstance(page_limit, int) or page_limit < 1
+  ):
+    return jsonify({'success': False, 'message': 'page_limit must be a positive integer'}), 400
+  if page_limit is not None and (
+    isinstance(page_number, bool) or not isinstance(page_number, int) or page_number < 1
+  ):
+    return jsonify({'success': False, 'message': 'page_number must be a positive integer'}), 400
+  if page_limit is None and 'page_number' in payload:
+    return jsonify({'success': False, 'message': 'page_number requires page_limit'}), 400
+
   from reports import PatentReportsNotFound, build_patent_reports
+  from reports.admin_report_sessions import (
+    AdminReportSessionError,
+    create_admin_report_session,
+  )
+  from reports.builders import (
+    patent_report_groups,
+    rank_patent_report_groups,
+    render_patent_report_groups,
+  )
+  from reports.data_processors import resolve_patent_report_cases
 
   try:
-    pdf, title = build_patent_reports(**selectors)
+    if page_limit is None:
+      pdf, title = build_patent_reports(**selectors)
+      session_id = None
+    else:
+      candidates = resolve_patent_report_cases(selectors['case_ids'], selectors['patent_ids'])
+      if not candidates:
+        raise PatentReportsNotFound('No cases matched the supplied IDs')
+      session = create_admin_report_session(
+        rank_patent_report_groups(patent_report_groups(candidates)),
+        page_limit,
+      )
+      session_id = session['session_id']
+      pdf, title = _paged_admin_report_pdf(
+        session, page_number=page_number, base_url=request.url_root,
+      )
   except PatentReportsNotFound as exc:
     return jsonify({'success': False, 'message': str(exc)}), 404
+  except AdminReportSessionError as exc:
+    return jsonify({'success': False, 'message': str(exc)}), 404
+  except ValueError as exc:
+    return jsonify({'success': False, 'message': str(exc)}), 400
   except Exception:
     app.logger.exception('Admin patent report generation failed')
+    return jsonify({'success': False, 'message': 'Failed to build patent report'}), 500
+  response, status = _pdf_download_response(pdf, _report_pdf_filename(title))
+  response.headers['Cache-Control'] = 'no-store'
+  if session_id:
+    response.headers['X-Report-Session-Id'] = session_id
+  return response, status
+
+
+def _optional_positive_int(raw, name):
+  if raw is None or raw == '':
+    return None
+  try:
+    value = int(raw)
+  except (TypeError, ValueError) as exc:
+    raise ValueError(f'{name} must be a positive integer') from exc
+  if value < 1:
+    raise ValueError(f'{name} must be a positive integer')
+  return value
+
+
+def _paged_admin_report_pdf(session, *, page_number=None, start_point=None, count=None, base_url=''):
+  from reports.admin_report_sessions import slice_admin_report_session
+  from reports.builders import render_patent_report_groups
+
+  page = slice_admin_report_session(
+    session, page_number=page_number, start_point=start_point, count=count,
+  )
+  title = (
+    f"Patents {page['start_point']}-{page['end_point']} of {page['total']}"
+  )
+  subtitle = (
+    'Patent and product findings ranked by the strongest product similarity.'
+  )
+  next_url = None
+  next_label = None
+  if page['next_start'] is not None:
+    next_label = (
+      f"Get Next {page['next_count']}/{page['total']} Patent Reports"
+    )
+    next_url = (
+      f"{base_url.rstrip('/')}/api/report/patent-reports/session/{session['session_id']}"
+      f"?start_point={page['next_start']}&count={page['next_count']}"
+      f"&page_number={page['next_page']}"
+    )
+  return render_patent_report_groups(
+    page['groups'],
+    title=title,
+    subtitle=subtitle,
+    next_report_url=next_url,
+    next_report_label=next_label,
+  )
+
+
+@app.route('/api/report/patent-reports/session/<session_id>', methods=['GET'])
+def api_report_patent_reports_session(session_id):
+  """Download the next saved admin patent-report page. No bearer token."""
+  from reports.admin_report_sessions import AdminReportSessionError, load_admin_report_session
+
+  try:
+    session = load_admin_report_session(session_id)
+    pdf, title = _paged_admin_report_pdf(
+      session,
+      page_number=_optional_positive_int(request.args.get('page_number'), 'page_number'),
+      start_point=_optional_positive_int(request.args.get('start_point'), 'start_point'),
+      count=_optional_positive_int(request.args.get('count'), 'count'),
+      base_url=request.url_root,
+    )
+  except AdminReportSessionError as exc:
+    return jsonify({'success': False, 'message': str(exc)}), 404
+  except ValueError as exc:
+    return jsonify({'success': False, 'message': str(exc)}), 400
+  except Exception:
+    app.logger.exception('Admin patent report session download failed')
     return jsonify({'success': False, 'message': 'Failed to build patent report'}), 500
   response, status = _pdf_download_response(pdf, _report_pdf_filename(title))
   response.headers['Cache-Control'] = 'no-store'

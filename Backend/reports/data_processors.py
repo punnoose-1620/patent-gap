@@ -437,6 +437,65 @@ def hit_timestamp(entry: dict) -> Optional[datetime]:
     return None
 
 
+def best_report_similarity(entry: dict) -> Optional[float]:
+    """Highest report-visible similarity on one infringement entry."""
+    if not isinstance(entry, dict):
+        return None
+    scores: List[float] = []
+    for row in entry.get('infringements') or []:
+        if not isinstance(row, dict):
+            continue
+        score = row.get('calculated_similarity_score')
+        if isinstance(score, (int, float)) and float(score) >= REPORT_MIN_SIMILARITY:
+            scores.append(float(score))
+    for row in entry.get('similar_claims') or []:
+        if not isinstance(row, dict):
+            continue
+        score = row.get('similarity_score', row.get('calculated_similarity_score'))
+        if isinstance(score, (int, float)) and float(score) >= REPORT_MIN_SIMILARITY:
+            scores.append(float(score))
+    if scores:
+        return max(scores)
+    top = entry.get('similarity_score') or entry.get('average_similarity') or entry.get('risk_score')
+    if isinstance(top, (int, float)) and float(top) >= REPORT_MIN_SIMILARITY:
+        return float(top)
+    return None
+
+
+def case_report_relevance(case: dict) -> Tuple[int, float]:
+    """
+    Rank one case for the paged admin report.
+
+    Higher tuples sort first: scored product hits, unscored product hits,
+    scored patent hits, unscored patent hits, then cases with no findings.
+    """
+    product_scores: List[float] = []
+    patent_scores: List[float] = []
+    has_product = False
+    has_patent = False
+    for entry in case.get('infringements') or []:
+        if not isinstance(entry, dict):
+            continue
+        score = best_report_similarity(entry)
+        if classify_hit(entry) == 'product':
+            has_product = True
+            if score is not None:
+                product_scores.append(score)
+        else:
+            has_patent = True
+            if score is not None:
+                patent_scores.append(score)
+    if product_scores:
+        return 4, max(product_scores)
+    if has_product:
+        return 3, 0.0
+    if patent_scores:
+        return 2, max(patent_scores)
+    if has_patent:
+        return 1, 0.0
+    return 0, 0.0
+
+
 def average_similarity_for_entry(entry: dict) -> Optional[float]:
     """
     Mean of nested matrix/chart scores for one infringement entry.
