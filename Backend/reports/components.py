@@ -1347,6 +1347,21 @@ def index_section(
     return story
 
 
+def _one_line_title(text: str, width: float) -> str:
+    """Keep an overview title on one line, ending with .... when it does not fit."""
+    title = ' '.join((text or '').split())
+    font = S.FONTS['body']
+    size = 7.5
+    usable = max(width - 6, 12)
+    if stringWidth(title, font, size) <= usable:
+        return title
+    ellipsis = '....'
+    trimmed = title
+    while trimmed and stringWidth(trimmed + ellipsis, font, size) > usable:
+        trimmed = trimmed[:-1]
+    return (trimmed.rstrip(' ,;:-') + ellipsis) if trimmed else ellipsis
+
+
 def _overview_cell(text: str, styles: dict, *, left: bool = False, score: Optional[float] = None) -> Paragraph:
     style = styles['table_cell_left'] if left else styles['table_cell']
     if score is not None and float(score) >= S.MATCH_TICK_THRESHOLD:
@@ -1499,7 +1514,7 @@ def overview_statistics_section(
         for row in block.patents:
             rows.append([
                 _overview_cell(row.patent_id, styles),
-                _overview_cell(row.title, styles, left=True),
+                _overview_cell(_one_line_title(row.title, patent_widths[1]), styles, left=True),
                 _overview_cell(row.owner, styles, left=True),
                 _overview_cell(str(row.product_count), styles),
                 _overview_cell(_pct(row.best_product_score), styles, score=row.best_product_score),

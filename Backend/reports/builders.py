@@ -1049,7 +1049,6 @@ def _build_next_report_pdf(
             f'<link href="{safe_url}" color="blue">{safe_label}</link>',
             state.styles['body'],
         ),
-        Paragraph(safe_url, state.styles['body']),
     ]
     return build_pdf(story, state)
 
